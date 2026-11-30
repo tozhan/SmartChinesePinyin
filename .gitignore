@@ -1,0 +1,42 @@
+# Swift / Xcode build artifacts
+.build/
+.swiftpm/
+build/
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+
+# Packaged macOS apps, installers & disk images
+dist/
+release/
+*.app/
+*.pkg
+*.dmg
+
+# Local offline LLM models, compiled vendor runtimes & Python virtualenv
+models/
+vendor/
+llm_engine/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.dylib
+*.so
+
+# Generated offline lexicon & runtime caches / sockets / logs
+data/lexicon.sqlite
+data/token_pinyin_cache_*.json
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sock
+*.lock
+*.log
+
+# macOS Finder / editor files
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*~

@@ -1,0 +1,17 @@
+[project]
+name = "smart-pinyin-llm-engine"
+version = "0.1.0"
+description = "Offline local MLX LLM prediction engine for SmartPinyin macOS Input Method"
+requires-python = ">=3.11"
+dependencies = [
+    "mlx>=0.22.0",
+    "mlx-lm>=0.21.0",
+    "pypinyin>=0.53.0",
+    "jieba>=0.42.1",
+    "huggingface-hub>=0.26.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
