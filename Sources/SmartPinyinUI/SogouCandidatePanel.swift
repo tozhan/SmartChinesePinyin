@@ -3,45 +3,6 @@ import CoreGraphics
 import SwiftUI
 import SmartPinyinCore
 
-/// Native macOS translucent frosted glass material (`NSVisualEffectView`) for behind-window vibrancy.
-public struct FrostedBackdropView: NSViewRepresentable {
-    public let isDark: Bool
-    public let cornerRadius: CGFloat
-
-    public init(isDark: Bool, cornerRadius: CGFloat) {
-        self.isDark = isDark
-        self.cornerRadius = cornerRadius
-    }
-
-    public func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.blendingMode = .behindWindow
-        view.state = .active
-        view.wantsLayer = true
-        view.layer?.cornerRadius = cornerRadius
-        view.layer?.masksToBounds = true
-        applyStyle(to: view)
-        return view
-    }
-
-    public func updateNSView(_ view: NSVisualEffectView, context: Context) {
-        view.layer?.cornerRadius = cornerRadius
-        applyStyle(to: view)
-    }
-
-    public static func dismantleNSView(_ view: NSVisualEffectView, coordinator: ()) {
-        // Explicitly deactivate behind-window blur before removal so macOS WindowServer clears blur state
-        view.state = .inactive
-        view.blendingMode = .withinWindow
-        view.isHidden = true
-    }
-
-    private func applyStyle(to view: NSVisualEffectView) {
-        view.material = isDark ? .hudWindow : .menu
-        view.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
-    }
-}
-
 /// Observable view model bridged into the floating Sogou-style NSPanel.
 @MainActor
 public final class CandidatePanelViewModel: ObservableObject {
@@ -53,8 +14,10 @@ public final class CandidatePanelViewModel: ObservableObject {
     @Published public var useFrostedGlass: Bool = false
     @Published public var compactMode: Bool = true
     @Published public var acceptKeyBadge: String = "Tab"
+    @Published public var feedbackMessage: String? = nil
 
     public var onSelectPageOffset: ((Int) -> Void)?
+    public var onDeletePageOffset: ((Int) -> Void)?
     public var onPreviousPage: (() -> Void)?
     public var onNextPage: (() -> Void)?
     public var onDismiss: (() -> Void)?
@@ -78,6 +41,7 @@ public final class SogouCandidatePanelController {
     private var hostingView: NSHostingView<SogouCandidateCardView>
     private var lastAnchorRect: NSRect = .zero
     private var autoHideWorkItem: DispatchWorkItem?
+    private var feedbackWorkItem: DispatchWorkItem?
     private var fadeGeneration: UInt64 = 0
     private var isPointerHovering: Bool = false
     private var lastAutoHideSeconds: Double = 4.0
@@ -132,40 +96,28 @@ public final class SogouCandidatePanelController {
     }
 
     private static func makePanel(contentView: NSView) -> NSPanel {
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 280, height: 64),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
+        let panel = FloatingPanelSupport.configure(
+            NSPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 280, height: 64),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            ),
+            contentView: contentView,
+            level: NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.popUpMenuWindow)) + 2)
         )
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.popUpMenuWindow)) + 2)
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        panel.hidesOnDeactivate = false
         panel.ignoresMouseEvents = false
-        panel.contentView = contentView
         return panel
     }
 
     /// Recreate the underlying NSPanel when frosted glass is toggled off/on so macOS WindowServer
     /// completely discards any lingering behind-window Gaussian blur backdrop attached to the old window.
     private func rebuildPanelSurface() {
-        let oldFrame = panel.frame
-        let wasVisible = panel.isVisible
-        panel.orderOut(nil)
-        panel.contentView = nil
-        panel.close()
-
-        let freshHosting = NSHostingView(rootView: SogouCandidateCardView(viewModel: viewModel))
-        freshHosting.sizingOptions = [.intrinsicContentSize]
-        let freshPanel = Self.makePanel(contentView: freshHosting)
-        freshPanel.setFrame(oldFrame, display: false)
-        self.hostingView = freshHosting
-        self.panel = freshPanel
-        if wasVisible {
-            freshPanel.orderFrontRegardless()
+        self.panel = FloatingPanelSupport.replaceSurface(oldPanel: panel) {
+            let freshHosting = NSHostingView(rootView: SogouCandidateCardView(viewModel: viewModel))
+            freshHosting.sizingOptions = [.intrinsicContentSize]
+            self.hostingView = freshHosting
+            return Self.makePanel(contentView: freshHosting)
         }
     }
 
@@ -224,8 +176,8 @@ public final class SogouCandidatePanelController {
         lastSettingsForResize = settings
         lastExplicitHostWindow = hostWindowFrame
 
-        // Include page numbers, selection, and AI badge state so resizing NEVER uses a stale frame!
-        let visibleSig = "\(snapshot.mode.rawValue)|\(snapshot.preeditDisplay)|\(snapshot.secondaryHint)|\(snapshot.currentPage)/\(snapshot.totalPages)|\(snapshot.selectedIndexInPage)|\(snapshot.llmStatus.isPredicting)|\(snapshot.llmStatus.connected)|\(settings.layout.rawValue)|\(settings.compactCandidateBar)|\(settings.effectiveAcceptKeyBadge)|" +
+        // Include page numbers, selection, feedback toast, and AI badge state so resizing NEVER uses a stale frame!
+        let visibleSig = "\(snapshot.mode.rawValue)|\(snapshot.preeditDisplay)|\(snapshot.secondaryHint)|\(snapshot.currentPage)/\(snapshot.totalPages)|\(snapshot.selectedIndexInPage)|\(snapshot.llmStatus.isPredicting)|\(snapshot.llmStatus.connected)|\(settings.layout.rawValue)|\(settings.compactCandidateBar)|\(settings.effectiveAcceptKeyBadge)|\(viewModel.feedbackMessage ?? "")|" +
             snapshot.visibleCandidates.map { "\($0.text):\($0.annotation ?? "")" }.joined(separator: ",")
         let size: NSSize
         let needsMeasure = (visibleSig != lastContentSignature || frostedChanged || !panel.isVisible)
@@ -292,8 +244,33 @@ public final class SogouCandidatePanelController {
         panel.isVisible && panel.frame.contains(point)
     }
 
+    /// Briefly display a non-intrusive inline feedback pill (e.g. "已删除「xxx」") in the candidate bar.
+    public func showFeedback(_ message: String, duration: TimeInterval = 1.8) {
+        feedbackWorkItem?.cancel()
+        viewModel.feedbackMessage = message
+        if panel.isVisible {
+            let size = measureCurrentCardSize(mode: viewModel.snapshot.mode)
+            positionPanel(
+                size: size,
+                near: lastAnchorRect,
+                mode: lastSettingsForResize.candidatePositionMode,
+                explicitHostWindow: lastExplicitHostWindow
+            )
+        }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.viewModel.feedbackMessage = nil
+            self.feedbackWorkItem = nil
+        }
+        feedbackWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: item)
+    }
+
     public func hide() {
         cancelAutoHideTimer()
+        feedbackWorkItem?.cancel()
+        feedbackWorkItem = nil
+        viewModel.feedbackMessage = nil
         isPointerHovering = false
         if panel.isVisible {
             panel.orderOut(nil)
@@ -615,19 +592,27 @@ public struct SogouCandidateCardView: View {
 
     @ViewBuilder
     private var cardBackdrop: some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        ZStack {
-            if viewModel.useFrostedGlass {
-                FrostedBackdropView(isDark: palette.isDark, cornerRadius: cornerRadius)
-                shape.fill(palette.cardBackground.opacity(palette.isDark ? 0.24 : 0.22))
-            } else {
-                shape.fill(palette.cardBackground.opacity(1.0))
-            }
-        }
-        .clipShape(shape)
-        .overlay(
-            shape.strokeBorder(palette.cardBorder.opacity(viewModel.useFrostedGlass ? 0.85 : 1.0), lineWidth: 1)
+        FrostedCardBackdrop(
+            shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
+            cornerRadius: cornerRadius,
+            palette: palette,
+            useFrostedGlass: viewModel.useFrostedGlass,
+            borderOpacity: viewModel.useFrostedGlass ? 0.85 : 1.0
         )
+    }
+
+    @ViewBuilder
+    private var feedbackBadge: some View {
+        if let feedback = viewModel.feedbackMessage, !feedback.isEmpty {
+            Text(feedback)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundColor(palette.schemeBadgeText)
+                .lineLimit(1)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(Capsule().fill(palette.schemeBadgeBackground.opacity(0.92)))
+                .fixedSize(horizontal: true, vertical: true)
+        }
     }
 
     /// Ultra-compact single-row floating capsule (~32pt tall) for idle AI auto-recommendations.
@@ -664,13 +649,19 @@ public struct SogouCandidateCardView: View {
                         )
                 )
                 .contentShape(Rectangle())
-                .onHover { hovering in
-                    hoveredIndex = hovering ? idx : nil
-                }
-                .onTapGesture {
-                    viewModel.onSelectPageOffset?(idx)
-                }
+                .overlay(
+                    CandidateMouseOverlay(
+                        tooltip: "左键采纳 · 右键删除/忘掉此词",
+                        onLeftClick: { viewModel.onSelectPageOffset?(idx) },
+                        onRightClick: { viewModel.onDeletePageOffset?(idx) },
+                        onHoverChanged: { hovering in
+                            hoveredIndex = hovering ? idx : (hoveredIndex == idx ? nil : hoveredIndex)
+                        }
+                    )
+                )
             }
+
+            feedbackBadge
 
             Text(viewModel.acceptKeyBadge)
                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -734,6 +725,8 @@ public struct SogouCandidateCardView: View {
             Spacer(minLength: 10)
 
             HStack(spacing: 4) {
+                feedbackBadge
+
                 Text(snap.scheme.shortBadge)
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundColor(palette.schemeBadgeText)
@@ -880,12 +873,16 @@ public struct SogouCandidateCardView: View {
                 )
         )
         .contentShape(Rectangle())
-        .onHover { hovering in
-            hoveredIndex = hovering ? indexInPage : nil
-        }
-        .onTapGesture {
-            viewModel.onSelectPageOffset?(indexInPage)
-        }
+        .overlay(
+            CandidateMouseOverlay(
+                tooltip: "左键上屏 · 右键从个人词库删除此词",
+                onLeftClick: { viewModel.onSelectPageOffset?(indexInPage) },
+                onRightClick: { viewModel.onDeletePageOffset?(indexInPage) },
+                onHoverChanged: { hovering in
+                    hoveredIndex = hovering ? indexInPage : (hoveredIndex == indexInPage ? nil : hoveredIndex)
+                }
+            )
+        )
     }
 
     @ViewBuilder
@@ -917,5 +914,78 @@ public struct SogouCandidateCardView: View {
         }
         .fixedSize(horizontal: true, vertical: true)
         .padding(.leading, 4)
+    }
+}
+
+/// Non-activating AppKit mouse overlay for candidate chips inside `NSPanel(.nonactivatingPanel)`.
+/// Handles left-click (commit), right-click (permanently forget from `user_words` & suppress),
+/// and hover tracking cleanly without ever stealing window focus from the host application!
+private struct CandidateMouseOverlay: NSViewRepresentable {
+    let tooltip: String
+    let onLeftClick: () -> Void
+    let onRightClick: () -> Void
+    let onHoverChanged: (Bool) -> Void
+
+    func makeNSView(context: Context) -> CandidateMouseOverlayView {
+        let view = CandidateMouseOverlayView()
+        view.toolTip = tooltip
+        view.onLeftClick = onLeftClick
+        view.onRightClick = onRightClick
+        view.onHoverChanged = onHoverChanged
+        return view
+    }
+
+    func updateNSView(_ nsView: CandidateMouseOverlayView, context: Context) {
+        nsView.toolTip = tooltip
+        nsView.onLeftClick = onLeftClick
+        nsView.onRightClick = onRightClick
+        nsView.onHoverChanged = onHoverChanged
+    }
+}
+
+private final class CandidateMouseOverlayView: NSView {
+    var onLeftClick: (() -> Void)?
+    var onRightClick: (() -> Void)?
+    var onHoverChanged: ((Bool) -> Void)?
+    private var trackingAreaRef: NSTrackingArea?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        // Support Control+Click as standard macOS secondary click as well
+        if event.modifierFlags.contains(.control) {
+            onRightClick?()
+            return
+        }
+        onLeftClick?()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onRightClick?()
     }
 }

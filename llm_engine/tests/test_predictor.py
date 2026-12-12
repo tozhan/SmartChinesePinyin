@@ -349,6 +349,33 @@ def test_bilingual_english_inference_and_context_disambiguation(predictor: MLXPi
     print("[task_word DES vs Chinese de]:", top_de, f"({r_de_vs_des['latency_ms']}ms)")
     assert top_de[0] == "的", f"Expected 的 #1 over task word DES when typing lowercase de, got {top_de}"
 
+    # 6b. Function-word anchors (的/得/地 with base_score >= 11) must stay on page 1 even when
+    #     LLM next-token scores prefer content words after ordinary adjective contexts.
+    r_de_anchor = predictor.predict_pinyin(
+        task_id="task_de_anchor",
+        context="我们需要一个更好",
+        scheme="xiaohe",
+        raw_input="de",
+        segmentations=[["de"]],
+        is_complete_flags=[[True]],
+        base_candidates=[
+            {"text": "的", "pinyin": "de", "score": 12.44, "consumed_syllables": 1, "annotation": "常用"},
+            {"text": "得", "pinyin": "de", "score": 12.18, "consumed_syllables": 1, "annotation": "常用"},
+            {"text": "地", "pinyin": "de", "score": 12.03, "consumed_syllables": 1, "annotation": "常用"},
+            {"text": "德", "pinyin": "de", "score": 10.30, "consumed_syllables": 1},
+            {"text": "锝", "pinyin": "de", "score": 9.20, "consumed_syllables": 1},
+            {"text": "底", "pinyin": "de", "score": 7.32, "consumed_syllables": 1},
+            {"text": "登", "pinyin": "de", "score": 7.04, "consumed_syllables": 1},
+        ],
+        max_results=8,
+        english_mode=False,
+        prefer_english=False,
+    )
+    top_anchor = [c["text"] for c in r_de_anchor["candidates"]]
+    print("[function-word anchor de after 更好]:", top_anchor, f"({r_de_anchor['latency_ms']}ms)")
+    assert top_anchor[0] == "的", f"Expected 的 pinned #1 after 更好, got {top_anchor}"
+    assert set(top_anchor[:3]) == {"的", "得", "地"}, f"Expected 的/得/地 pinned in top 3, got {top_anchor[:3]}"
+
     r_des_upper = predictor.predict_pinyin(
         task_id="task_en_des_guard",
         context="我们使用 DES 加密算法来处理这个核心",

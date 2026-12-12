@@ -56,18 +56,6 @@ public final class TaskContextStore: @unchecked Sendable {
         return activeTaskId
     }
 
-    public var currentTask: TaskContext {
-        lock.lock()
-        defer { lock.unlock() }
-        return tasks[activeTaskId] ?? TaskContext(id: activeTaskId, title: activeTaskId)
-    }
-
-    public var allTasks: [TaskContext] {
-        lock.lock()
-        defer { lock.unlock() }
-        return tasks.values.sorted { $0.updatedAt > $1.updatedAt }
-    }
-
     /// Switch to (or lazily create) a task context, e.g., when switching apps or task tabs.
     @discardableResult
     public func activateTask(id: String, title: String? = nil) -> TaskContext {
@@ -142,11 +130,6 @@ public final class TaskContextStore: @unchecked Sendable {
             ctx.updatedAt = Date()
             tasks[activeTaskId] = ctx
         }
-    }
-
-    /// Replace the active task's retained text explicitly (e.g. user edited or pasted context).
-    public func setContextText(_ text: String) {
-        syncSurroundingPrefix(text)
     }
 
     /// Update ephemeral window/chat background context (already redacted by `SensitiveTextRedactor`).

@@ -10,7 +10,7 @@ cd "$ROOT"
 swift build -c release --disable-sandbox
 
 echo "==> [2/5] Preparing dist/SmartPinyin.app bundle ..."
-rm -rf "$DIST/SmartPinyin.app" "$DIST/SmartPinyinStudio.app"
+rm -rf "$DIST/SmartPinyin.app"
 mkdir -p "$DIST/SmartPinyin.app/Contents/MacOS" \
          "$DIST/SmartPinyin.app/Contents/Resources"
 
@@ -39,14 +39,17 @@ echo "==> [4/5] Generating macOS HiDPI menu-bar icons (TIFF + PDF) & App icon (I
 swift "$ROOT/scripts/generate_icons.swift" "$DIST/SmartPinyin.app/Contents/Resources"
 
 echo "==> [5/5] Signing macOS bundle (preferring stable Apple Development cert so Accessibility trust persists) ..."
+# IMPORTANT: do NOT use --options runtime (hardened runtime) for local IMKit installs.
+# Hardened + Apple Development (un-notarized) makes Gatekeeper reject the bundle (spctl),
+# and sandboxed hosts (Youdao Dict / ProDrafts) then fail to bind the IMK server and snap
+# the input source back to another Chinese IME (commonly Sogou).
 SIGN_ID="${SMART_PINYIN_SIGN_ID:-}"
 if [[ -z "$SIGN_ID" ]]; then
   SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/{print $2; exit}')"
 fi
 if [[ -n "$SIGN_ID" ]]; then
-  echo "    Using signing identity: $SIGN_ID"
-  codesign --force --deep --options runtime --sign "$SIGN_ID" "$DIST/SmartPinyin.app" 2>/dev/null \
-    || codesign --force --deep --sign "$SIGN_ID" "$DIST/SmartPinyin.app"
+  echo "    Using signing identity (no hardened runtime): $SIGN_ID"
+  codesign --force --deep --sign "$SIGN_ID" "$DIST/SmartPinyin.app"
 else
   echo "    No Apple Development certificate found; falling back to ad-hoc signature."
   codesign --force --deep --sign - "$DIST/SmartPinyin.app"

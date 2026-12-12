@@ -199,6 +199,19 @@ public final class WindowContextReader: @unchecked Sendable {
         return (focused, nil, .success)
     }
 
+    /// Bypass the 1.2s read throttle after destructive host edits (⌘Z, ⌥⌫, ⌘⌫, ⌘X)
+    /// so the very next keystroke pulls the fresh, post-deletion editor text immediately.
+    public func invalidateThrottle(for bundleId: String? = nil) {
+        stateLock.lock()
+        if let bundleId, !bundleId.isEmpty {
+            let prefix = "\(bundleId)|"
+            lastReadTimeByKey = lastReadTimeByKey.filter { !$0.key.hasPrefix(prefix) }
+        } else {
+            lastReadTimeByKey.removeAll(keepingCapacity: true)
+        }
+        stateLock.unlock()
+    }
+
     /// Asynchronously read focused input fallback + active chat area context on a background queue.
     /// Never blocks the Main Thread or keystrokes!
     public func readContextAsync(

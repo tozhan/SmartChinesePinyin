@@ -133,40 +133,29 @@ public final class SogouStatusBarPanelController {
     }
 
     private static func makePanel(contentView: NSView) -> DraggableStatusBarPanel {
-        let panel = DraggableStatusBarPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 360, height: 48),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
+        let panel = FloatingPanelSupport.configure(
+            DraggableStatusBarPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 360, height: 48),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            ),
+            contentView: contentView,
+            level: .floating
         )
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.level = .floating
         panel.isMovableByWindowBackground = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        panel.hidesOnDeactivate = false
-        panel.contentView = contentView
         return panel
     }
 
     private func rebuildPanelSurface() {
-        let oldFrame = panel.frame
-        let wasVisible = panel.isVisible
-        panel.orderOut(nil)
-        panel.contentView = nil
-        panel.close()
-
-        let freshHosting = NSHostingView(rootView: SogouStatusBarView(viewModel: viewModel))
-        let freshPanel = Self.makePanel(contentView: freshHosting)
-        freshPanel.onDragFinished = { [weak self] origin in
-            self?.saveOrigin(origin)
-        }
-        freshPanel.setFrame(oldFrame, display: false)
-        self.hostingView = freshHosting
-        self.panel = freshPanel
-        if wasVisible {
-            freshPanel.orderFrontRegardless()
+        self.panel = FloatingPanelSupport.replaceSurface(oldPanel: panel) {
+            let freshHosting = NSHostingView(rootView: SogouStatusBarView(viewModel: viewModel))
+            self.hostingView = freshHosting
+            let freshPanel = Self.makePanel(contentView: freshHosting)
+            freshPanel.onDragFinished = { [weak self] origin in
+                self?.saveOrigin(origin)
+            }
+            return freshPanel
         }
     }
 
@@ -442,20 +431,12 @@ public struct SogouStatusBarView: View {
         .padding(.horizontal, viewModel.isCollapsed ? 7 : 10)
         .padding(.vertical, 6)
         .background(
-            ZStack {
-                if viewModel.settings.useFrostedGlass {
-                    FrostedBackdropView(isDark: palette.isDark, cornerRadius: 20)
-                    Capsule(style: .continuous)
-                        .fill(palette.cardBackground.opacity(palette.isDark ? 0.24 : 0.22))
-                } else {
-                    Capsule(style: .continuous)
-                        .fill(palette.cardBackground.opacity(1.0))
-                }
-            }
-            .clipShape(Capsule(style: .continuous))
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(palette.cardBorder.opacity(0.85), lineWidth: 1)
+            FrostedCardBackdrop(
+                shape: Capsule(style: .continuous),
+                cornerRadius: 20,
+                palette: palette,
+                useFrostedGlass: viewModel.settings.useFrostedGlass,
+                borderOpacity: 0.85
             )
         )
         .shadow(color: palette.shadowColor, radius: 9, x: 0, y: 3)

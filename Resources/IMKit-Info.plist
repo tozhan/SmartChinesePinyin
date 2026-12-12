@@ -21,7 +21,7 @@
     <key>CFBundleShortVersionString</key>
     <string>1.0.0</string>
     <key>CFBundleVersion</key>
-    <string>102</string>
+    <string>104</string>
     <key>NSHumanReadableCopyright</key>
     <string>Copyright © 2026 SmartChinesePinyin. 100% Offline Local AI Pinyin Input Method.</string>
     <key>LSBackgroundOnly</key>
@@ -32,6 +32,11 @@
     <string>SmartPinyin_Connection</string>
     <key>InputMethodServerControllerClass</key>
     <string>SmartPinyinController</string>
+    <!-- Required on newer macOS so sandboxed/WebKit hosts (Youdao, ProDrafts) can bind the IMK server. -->
+    <key>InputMethodServerDelegateClass</key>
+    <string>SmartPinyinController</string>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
     <key>TISIconIsTemplate</key>
     <true/>
     <key>TISIntendedLanguage</key>

@@ -280,11 +280,6 @@ public struct InputStateSnapshot: Sendable {
     /// Latest auto-recommendations for the current task context (used for inline ghost text & recommendation bar).
     public var autoRecommendations: [Candidate]
 
-    public var topAutoRecommendation: Candidate? {
-        guard mode == .nextPredict else { return nil }
-        return autoRecommendations.first
-    }
-
     public var visibleCandidates: [Candidate] {
         guard !candidates.isEmpty else { return [] }
         let start = currentPage * pageSize
@@ -447,5 +442,11 @@ public enum SmartPinyinPaths {
     public static func userDBPath() -> String {
         try? FileManager.default.createDirectory(atPath: appSupportDir, withIntermediateDirectories: true)
         return appSupportDir + "/user_history.sqlite"
+    }
+
+    /// Persistent local typing statistics SQLite database (daily cache <= 365 days + monthly rollup).
+    public static func typingStatsDBPath() -> String {
+        try? FileManager.default.createDirectory(atPath: appSupportDir, withIntermediateDirectories: true)
+        return appSupportDir + "/typing_stats.sqlite"
     }
 }

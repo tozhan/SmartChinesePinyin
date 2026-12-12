@@ -123,10 +123,6 @@ public enum PinyinTable {
         return lower
     }
 
-    public static func isValidSyllable(_ raw: String) -> Bool {
-        validSyllables.contains(normalizeSyllable(raw))
-    }
-
     /// Split a valid syllable into `(initial, final)`. Zero-initial syllables return `("", syllable)`.
     public static func splitInitialFinal(_ syllable: String) -> (initial: String, final: String) {
         let s = normalizeSyllable(syllable)
@@ -139,11 +135,5 @@ public enum PinyinTable {
             }
         }
         return ("", s)
-    }
-
-    /// Return the single-letter initial key used for 简拼 (first letter of syllable).
-    public static func initialLetter(of syllable: String) -> String {
-        guard let first = syllable.first else { return "" }
-        return String(first)
     }
 }

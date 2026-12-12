@@ -101,3 +101,100 @@ public struct SogouPalette: Sendable {
         }
     }
 }
+
+/// Native macOS translucent frosted glass material (`NSVisualEffectView`) for behind-window vibrancy.
+public struct FrostedBackdropView: NSViewRepresentable {
+    public let isDark: Bool
+    public let cornerRadius: CGFloat
+
+    public init(isDark: Bool, cornerRadius: CGFloat) {
+        self.isDark = isDark
+        self.cornerRadius = cornerRadius
+    }
+
+    public func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.blendingMode = .behindWindow
+        view.state = .active
+        view.wantsLayer = true
+        view.layer?.cornerRadius = cornerRadius
+        view.layer?.masksToBounds = true
+        applyStyle(to: view)
+        return view
+    }
+
+    public func updateNSView(_ view: NSVisualEffectView, context: Context) {
+        view.layer?.cornerRadius = cornerRadius
+        applyStyle(to: view)
+    }
+
+    public static func dismantleNSView(_ view: NSVisualEffectView, coordinator: ()) {
+        // Explicitly deactivate behind-window blur before removal so macOS WindowServer clears blur state
+        view.state = .inactive
+        view.blendingMode = .withinWindow
+        view.isHidden = true
+    }
+
+    private func applyStyle(to view: NSVisualEffectView) {
+        view.material = isDark ? .hudWindow : .menu
+        view.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+    }
+}
+
+/// Shared frosted/solid translucent card backdrop used by both the candidate panel and status bar pill.
+struct FrostedCardBackdrop<ShapeType: InsettableShape>: View {
+    let shape: ShapeType
+    let cornerRadius: CGFloat
+    let palette: SogouPalette
+    let useFrostedGlass: Bool
+    let borderOpacity: Double
+
+    var body: some View {
+        ZStack {
+            if useFrostedGlass {
+                FrostedBackdropView(isDark: palette.isDark, cornerRadius: cornerRadius)
+                shape.fill(palette.cardBackground.opacity(palette.isDark ? 0.24 : 0.22))
+            } else {
+                shape.fill(palette.cardBackground.opacity(1.0))
+            }
+        }
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(palette.cardBorder.opacity(borderOpacity), lineWidth: 1))
+    }
+}
+
+/// Shared AppKit configuration for borderless, non-activating IME floating panels.
+@MainActor
+enum FloatingPanelSupport {
+    static func configure<P: NSPanel>(
+        _ panel: P,
+        contentView: NSView,
+        level: NSWindow.Level
+    ) -> P {
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.level = level
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        panel.hidesOnDeactivate = false
+        panel.contentView = contentView
+        return panel
+    }
+
+    /// Tear down an existing floating panel and replace it with a freshly created instance so macOS
+    /// WindowServer discards any lingering behind-window Gaussian blur backdrop when vibrancy toggles.
+    static func replaceSurface<P: NSPanel>(oldPanel: P, buildFresh: () -> P) -> P {
+        let oldFrame = oldPanel.frame
+        let wasVisible = oldPanel.isVisible
+        oldPanel.orderOut(nil)
+        oldPanel.contentView = nil
+        oldPanel.close()
+
+        let fresh = buildFresh()
+        fresh.setFrame(oldFrame, display: false)
+        if wasVisible {
+            fresh.orderFrontRegardless()
+        }
+        return fresh
+    }
+}

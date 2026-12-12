@@ -27,6 +27,13 @@ public enum IMEKeyEvent: Equatable, Sendable {
     case acceptRecommend
 }
 
+/// Destructive edit shortcuts observed in the host application (used to cancel/verify pending word learning).
+public enum DestructiveEditKind: Equatable, Sendable {
+    case undo              // Cmd+Z
+    case wordOrLineDelete  // Opt+Backspace, Cmd+Backspace, ForwardDelete
+    case cut               // Cmd+X
+}
+
 /// Unified stateful IME controller coordinating:
 /// - Full Pinyin (`FullPinyinParser`) & Xiaohe Shuangpin (`XiaoheDecoder`)
 /// - Instant local SQLite lexicon + Viterbi sentence builder (`LexiconStore`)
@@ -36,6 +43,7 @@ public final class InputEngine: @unchecked Sendable {
     public let lexicon: LexiconStore
     public let contextStore: TaskContextStore
     public let llmClient: LLMClient
+    public let typingStats: TypingStatsStore
 
     public var settings: SmartPinyinSettings {
         didSet {
@@ -59,46 +67,93 @@ public final class InputEngine: @unchecked Sendable {
 
     // MARK: - Internal Composition State
     private let persistSettings: Bool
-    private var isChineseMode: Bool = true
+    public private(set) var isChineseMode: Bool = true
     /// When the user explicitly presses `Esc` or clicks `×`, remember the exact task context so
     /// focus changes, mouse clicks, or in-flight LLM responses never re-pop the panel until new input occurs.
-    private var dismissedContextForAutoRec: String? = nil
-    private var rawInput: String = ""
-    private var committedPrefix: String = ""
+    var dismissedContextForAutoRec: String? = nil
+    var rawInput: String = ""
+    var committedPrefix: String = ""
     private var committedPinyinPrefix: [String] = []
     private var committedRawHistory: [(text: String, rawChunk: String, pinyin: String)] = []
-    private var baseCandidates: [Candidate] = []
-    private var mergedCandidates: [Candidate] = []
-    private var nextPredictions: [Candidate] = []
-    private var selectedIndex: Int = 0
-    private var panelMode: PanelMode = .hidden
-    private var currentSegmentations: [PinyinSegmentation] = []
-    private var secondaryHint: String = ""
-    private var preeditDisplay: String = ""
-    private var isEnglishForced: Bool = false
-    private var preferEnglishInCurrentInput: Bool = false
+    var baseCandidates: [Candidate] = []
+    var mergedCandidates: [Candidate] = []
+    var nextPredictions: [Candidate] = []
+    var selectedIndex: Int = 0
+    var panelMode: PanelMode = .hidden
+    var currentSegmentations: [PinyinSegmentation] = []
+    var secondaryHint: String = ""
+    var preeditDisplay: String = ""
+    var isEnglishForced: Bool = false
+    var preferEnglishInCurrentInput: Bool = false
     /// True when the active input field is a password / secure field — disables all context retention & LLM calls!
     public private(set) var isInSecureField: Bool = false
 
-    private var llmStatus: LLMStatus = .offline
-    private var predictionGeneration: UInt64 = 0
-    private var pendingLLMTask: Task<Void, Never>?
+    var llmStatus: LLMStatus = .offline
+    var predictionGeneration: UInt64 = 0
+    var pendingLLMTask: Task<Void, Never>?
     private var doubleQuoteOpen: Bool = true
     private var singleQuoteOpen: Bool = true
     /// Tracks ONLY the verified contiguous text immediately preceding the caret on the CURRENT line
     /// (decoupled from multi-line `TaskContextStore` so line-start English input NEVER gets a stray leading space!).
     private var immediateAutoSpaceTail: String = ""
+    /// Set when the user backspaces into an existing English token on the current line (e.g. `Testing` -> `Test`),
+    /// preventing an unwanted space before the replacement suffix (`ed` -> `Tested`).
+    private var didBackspaceIntoEnglishToken: Bool = false
+    /// Tracks whether the user is mid-word while typing directly in English mode (`!isChineseMode`).
+    private var englishModeWordHasLetter: Bool = false
+    /// Wall-clock date hook for typing statistics (injectable for deterministic unit tests).
+    public var statsDateProvider: () -> Date = { Date() }
+
+    // MARK: - Delayed Survival-Confirmed Learning & Typo Rollback State
+
+    /// Configurable confirmation delay (seconds) before a committed word is persisted into `user_words`.
+    public var learningConfirmDelaySeconds: TimeInterval = 4.0
+    /// Time window (seconds) within which backspacing a freshly committed word cancels/demotes learning.
+    public var rollbackWindowSeconds: TimeInterval = 8.0
+    /// Cooldown (seconds) during which a backspaced word loses extra user/AI priority and reverts to its
+    /// default base-lexicon rank (without extra positional punishment). Right-click deletes remain hidden for the session.
+    public var sessionSuppressionTTLSeconds: TimeInterval = 30.0
+    /// Clock hook (defaults to monotonic system uptime; injectable for deterministic unit tests).
+    public var nowProvider: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+
+    struct PendingCommit {
+        let id: UInt64
+        let word: String
+        let insertedText: String
+        let pinyin: String
+        let committedAt: TimeInterval
+        var backspacedChars: Int = 0
+        var needsHostVerification: Bool = false
+        var cursorMovedAway: Bool = false
+    }
+
+    struct SuppressedEntry {
+        let word: String
+        let pinyin: String
+        let suppressedAt: TimeInterval
+        let permanentInSession: Bool
+    }
+
+    var pendingCommits: [PendingCommit] = []
+    var pendingCommitSeq: UInt64 = 0
+    var pendingConfirmWorkItem: DispatchWorkItem? = nil
+    var suppressedEntries: [SuppressedEntry] = []
+
+    /// Number of committed words currently waiting in the survival-confirmation buffer (useful for diagnostics/tests).
+    public var pendingLearningCount: Int { pendingCommits.count }
 
     public init(
         lexicon: LexiconStore = LexiconStore(),
         contextStore: TaskContextStore = TaskContextStore(),
         llmClient: LLMClient = LLMClient(),
+        typingStats: TypingStatsStore? = nil,
         settings: SmartPinyinSettings? = nil,
         persistSettings: Bool = true
     ) {
         self.lexicon = lexicon
         self.contextStore = contextStore
         self.llmClient = llmClient
+        self.typingStats = typingStats ?? TypingStatsStore(dbPath: persistSettings ? SmartPinyinPaths.typingStatsDBPath() : nil)
         self.persistSettings = persistSettings
         self.settings = settings ?? Self.loadSettings()
         self.contextStore.maxContextChars = self.settings.maxContextChars
@@ -197,6 +252,7 @@ public final class InputEngine: @unchecked Sendable {
     }
 
     public func toggleChineseMode() {
+        if !isChineseMode { flushEnglishModeWordIfNeeded() }
         isChineseMode.toggle()
         if !isChineseMode {
             cancelComposition()
@@ -207,6 +263,7 @@ public final class InputEngine: @unchecked Sendable {
 
     public func setChineseMode(_ enabled: Bool) {
         guard isChineseMode != enabled else { return }
+        if !isChineseMode { flushEnglishModeWordIfNeeded() }
         isChineseMode = enabled
         if !enabled { cancelComposition() } else { emitState() }
     }
@@ -217,6 +274,9 @@ public final class InputEngine: @unchecked Sendable {
 
     public func activateTask(id: String, title: String? = nil, initialContext: String? = nil) {
         let isSameTask = (contextStore.currentTaskId == id)
+        if !isSameTask {
+            flushPendingLearningsIfSurvived()
+        }
         cancelComposition()
         isInSecureField = WindowContextReader.isSystemSecureInputActive()
             || SensitiveTextRedactor.isBlockedApplication(bundleId: id)
@@ -250,6 +310,7 @@ public final class InputEngine: @unchecked Sendable {
 
         if snap.isSecureInput {
             isInSecureField = true
+            englishModeWordHasLetter = false
             pendingLLMTask?.cancel()
             llmClient.cancelQueuedPredictions()
             contextStore.clearWindowBackground()
@@ -271,6 +332,8 @@ public final class InputEngine: @unchecked Sendable {
 
         // Use AX focused input prefix as fallback when host app (e.g. Electron/Chrome/Lark) didn't provide IMKit text
         if !hasIMKitSurroundingText, !isComposing, let axPrefix = snap.focusedInputPrefix {
+            let prevText = contextStore.currentContextText()
+            reconcilePendingCommitsWithHostText(oldText: prevText, newText: axPrefix)
             contextStore.syncSurroundingPrefix(axPrefix)
             updateImmediateAutoSpaceTail(from: axPrefix)
         }
@@ -285,6 +348,7 @@ public final class InputEngine: @unchecked Sendable {
     public func setSecureFieldActive(_ active: Bool) {
         if active && !isInSecureField {
             isInSecureField = true
+            englishModeWordHasLetter = false
             pendingLLMTask?.cancel()
             llmClient.cancelQueuedPredictions()
             contextStore.clearWindowBackground()
@@ -298,6 +362,7 @@ public final class InputEngine: @unchecked Sendable {
     /// on mouse clicks or cursor movements — recommendations only appear while actively typing).
     public func syncSurroundingPrefix(_ text: String, triggerAutoRecommend: Bool = false) {
         let oldText = contextStore.currentContextText()
+        reconcilePendingCommitsWithHostText(oldText: oldText, newText: text)
         contextStore.syncSurroundingPrefix(text)
         updateImmediateAutoSpaceTail(from: text)
         let newText = contextStore.currentContextText()
@@ -315,6 +380,104 @@ public final class InputEngine: @unchecked Sendable {
         } else {
             emitState()
         }
+    }
+
+    /// Permanently remove a candidate from the personal dictionary (`user_words`) and suppress it
+    /// in the current session (invoked by right-clicking a candidate chip on the candidate panel).
+    /// Returns the deleted candidate text if found, or `nil` if the index was out of range.
+    @discardableResult
+    public func deleteCandidateOnCurrentPage(pageOffset: Int) -> String? {
+        let snap = currentSnapshot
+        let globalIdx = snap.currentPage * snap.pageSize + pageOffset
+        guard globalIdx >= 0 && globalIdx < snap.candidates.count else {
+            return nil
+        }
+        let target = snap.candidates[globalIdx]
+        let targetWord = target.text
+        let targetPinyin = target.pinyin
+        let previousSelectedIndex = selectedIndex
+
+        // 1. Cancel any pending learning for this word so it cannot later flush to `user_words`
+        pendingCommits.removeAll { $0.word.caseInsensitiveCompare(targetWord) == .orderedSame }
+
+        // 2. Delete permanently from writable personal SQLite dictionary
+        lexicon.deleteUserWord(word: targetWord, pinyin: targetPinyin.isEmpty ? nil : targetPinyin)
+
+        // 3. Suppress for the rest of this session so LLM/context/base dict won't immediately pop it back
+        addSuppression(word: targetWord, pinyin: targetPinyin, permanentInSession: true)
+
+        // 4. Refresh visible candidates immediately in place (preserving current page when possible)
+        if panelMode == .composing {
+            recomputeBaseCandidates(emit: false)
+            if !mergedCandidates.isEmpty {
+                selectedIndex = min(previousSelectedIndex, mergedCandidates.count - 1)
+            } else {
+                selectedIndex = 0
+            }
+            scheduleLLMPinyinPrediction(emitStatus: false)
+            emitState()
+        } else if panelMode == .nextPredict {
+            nextPredictions.removeAll { $0.text == targetWord }
+            if nextPredictions.isEmpty {
+                panelMode = .hidden
+                selectedIndex = 0
+            } else {
+                selectedIndex = min(previousSelectedIndex, nextPredictions.count - 1)
+            }
+            emitState()
+        }
+        return targetWord
+    }
+
+    /// Notify the engine that the host app received a destructive editing shortcut (`⌘Z`, `⌥⌫`, `⌘⌫`, `⌘X`, `ForwardDelete`).
+    /// Prevents recently committed words from auto-confirming into `user_words` until verified against host text,
+    /// and trims stale trailing text from `TaskContextStore` when undoing/deleting the just-committed word.
+    public func noteHostDestructiveEdit(_ kind: DestructiveEditKind) {
+        pendingConfirmWorkItem?.cancel()
+        pendingConfirmWorkItem = nil
+        resetImmediateAutoSpaceBoundary()
+
+        let now = nowProvider()
+        var didFlagRecent = false
+        for i in pendingCommits.indices {
+            if (now - pendingCommits[i].committedAt) <= rollbackWindowSeconds {
+                pendingCommits[i].needsHostVerification = true
+                didFlagRecent = true
+            }
+        }
+
+        // For undo / word-or-line-delete immediately after a commit, trim the just-committed tail from
+        // `TaskContextStore` right away so Electron/Chrome apps that don't expose `attributedSubstring`
+        // won't keep feeding the deleted typo to the LLM.
+        if didFlagRecent,
+           (kind == .undo || kind == .wordOrLineDelete),
+           let last = pendingCommits.last,
+           (now - last.committedAt) <= 4.0,
+           !last.cursorMovedAway {
+            let currentCtx = contextStore.currentContextText()
+            if currentCtx.hasSuffix(last.insertedText) {
+                contextStore.handleBackspace(count: last.insertedText.count)
+            } else if currentCtx.hasSuffix(last.word) {
+                contextStore.handleBackspace(count: last.word.count)
+            }
+        }
+    }
+
+    /// Notify the engine that the user moved the caret away (mouse click elsewhere, arrow keys, shortcuts, focus change).
+    /// Marks pending commits so unrelated future backspaces elsewhere in the document won't falsely demote them.
+    public func noteHostCursorMoved() {
+        for i in pendingCommits.indices {
+            pendingCommits[i].cursorMovedAway = true
+        }
+    }
+
+    /// Flush all unedited, unflagged pending commits into `user_words` immediately (and roll back any backspaced ones).
+    /// Called on focus departure (`deactivateServer`), task switch, and mature timer firing.
+    public func flushPendingLearningsIfSurvived() {
+        flushEnglishModeWordIfNeeded()
+        pendingConfirmWorkItem?.cancel()
+        pendingConfirmWorkItem = nil
+        confirmAllUneditedPendingCommits()
     }
 
     /// Explicitly request context-aware automatic recommendations for the current task's retained text.
@@ -368,14 +531,6 @@ public final class InputEngine: @unchecked Sendable {
         )
         dismissedContextForAutoRec = contextStore.currentContextText()
         return .commit(spacedWord)
-    }
-
-    /// Accept one of the current auto-recommendations by index (for UI pill clicks or shortcuts).
-    public func acceptAutoRecommendation(at index: Int) -> KeyAction {
-        guard index >= 0 && index < nextPredictions.count else { return .handled }
-        let picked = nextPredictions[index]
-        finalizeCommit(text: picked.text, pinyin: picked.pinyin.isEmpty ? nil : picked.pinyin)
-        return .commit(picked.text)
     }
 
     public func clearCurrentTaskContext() {
@@ -444,9 +599,15 @@ public final class InputEngine: @unchecked Sendable {
         if case .shiftTap = event {
             if isComposing {
                 let raw = committedPrefix + rawInput
+                let secureNow = isInSecureField || WindowContextReader.isSystemSecureInputActive()
+                let prevEndsWithAscii = immediateAutoSpaceTail.unicodeScalars.last.map(Self.isASCIILetter) ?? false
                 cancelComposition()
-                contextStore.appendCommitted(raw)
-                appendImmediateAutoSpaceTail(raw)
+                if !secureNow {
+                    recordTypedText(raw, continuingEnglishWord: prevEndsWithAscii)
+                    contextStore.appendCommitted(raw)
+                    appendImmediateAutoSpaceTail(raw)
+                }
+                didBackspaceIntoEnglishToken = false
                 return .commit(raw)
             }
             toggleChineseMode()
@@ -454,37 +615,61 @@ public final class InputEngine: @unchecked Sendable {
         }
 
         guard isChineseMode else {
-            // In English mode, still track plain text edits for task context — UNLESS in a password/secure field!
+            // In English mode, still track plain text edits for task context & typing stats — UNLESS in a password/secure field!
             guard !isInSecureField && !WindowContextReader.isSystemSecureInputActive() else {
+                englishModeWordHasLetter = false
                 return .passThrough
             }
             switch event {
             case .character(let ch):
+                // Track English word boundaries while typing directly in English mode
+                if ch.unicodeScalars.contains(where: Self.isASCIILetter) {
+                    englishModeWordHasLetter = true
+                } else if ch.unicodeScalars.contains(where: Self.isCJKUnified) {
+                    flushEnglishModeWordIfNeeded()
+                    recordTypedText(ch, continuingEnglishWord: false)
+                } else if let s = ch.unicodeScalars.first,
+                          !(Self.isASCIIDigit(s) || s == "'" || s == "-" || s == "_") {
+                    flushEnglishModeWordIfNeeded()
+                }
                 // If user just switched from Chinese to English and types an English letter right after CJK
                 // on the SAME line, automatically insert a clean half-width space (e.g. "使用" + Shift + "Swift" -> "使用 Swift")!
                 if settings.autoSpaceBetweenZhAndEn, shouldInsertAutoSpace(before: ch, betweenEnglishWords: false) {
                     let spaced = " " + ch
                     contextStore.appendCommitted(spaced)
                     appendImmediateAutoSpaceTail(spaced)
+                    didBackspaceIntoEnglishToken = false
                     emitState()
                     return .commit(spaced)
                 }
                 contextStore.appendCommitted(ch)
                 appendImmediateAutoSpaceTail(ch)
+                didBackspaceIntoEnglishToken = false
                 emitState()
             case .space:
+                flushEnglishModeWordIfNeeded()
+                confirmAllUneditedPendingCommits()
                 contextStore.appendCommitted(" ")
                 appendImmediateAutoSpaceTail(" ")
+                didBackspaceIntoEnglishToken = false
                 emitState()
             case .enter:
+                flushEnglishModeWordIfNeeded()
+                confirmAllUneditedPendingCommits()
                 contextStore.appendCommitted("\n")
                 resetImmediateAutoSpaceBoundary()
                 emitState()
             case .backspace:
+                handlePendingCommitBackspace()
                 contextStore.handleBackspace()
-                if !immediateAutoSpaceTail.isEmpty { immediateAutoSpaceTail.removeLast() }
+                noteImmediateAutoSpaceBackspace()
+                if !didBackspaceIntoEnglishToken {
+                    englishModeWordHasLetter = false
+                }
                 emitState()
             case .arrowLeft, .arrowRight, .arrowUp, .arrowDown, .tab:
+                flushEnglishModeWordIfNeeded()
+                noteHostCursorMoved()
                 resetImmediateAutoSpaceBoundary()
             default:
                 break
@@ -516,6 +701,7 @@ public final class InputEngine: @unchecked Sendable {
                 previousPage()
                 return .handled
             }
+            noteHostCursorMoved()
             resetImmediateAutoSpaceBoundary()
             if panelMode == .nextPredict {
                 dismissPanel()
@@ -526,6 +712,7 @@ public final class InputEngine: @unchecked Sendable {
                 nextPage()
                 return .handled
             }
+            noteHostCursorMoved()
             resetImmediateAutoSpaceBoundary()
             if panelMode == .nextPredict {
                 dismissPanel()
@@ -535,6 +722,9 @@ public final class InputEngine: @unchecked Sendable {
             return .handled
         case .acceptRecommend:
             if panelMode == .nextPredict && !nextPredictions.isEmpty {
+                return commitCandidate(at: selectedIndex)
+            }
+            if panelMode == .composing && !mergedCandidates.isEmpty {
                 return commitCandidate(at: selectedIndex)
             }
             return .passThrough
@@ -548,6 +738,9 @@ public final class InputEngine: @unchecked Sendable {
 
         // 1. Lowercase ASCII letters `a-z`: enter or continue Pinyin / Shuangpin / mixed English composition
         if ch >= "a" && ch <= "z" {
+            if rawInput.isEmpty && committedPrefix.isEmpty {
+                rollbackPartiallyDeletedPendingIfNeeded()
+            }
             dismissedContextForAutoRec = nil
             if panelMode == .nextPredict {
                 nextPredictions = []
@@ -559,6 +752,9 @@ public final class InputEngine: @unchecked Sendable {
 
         // 1b. Uppercase ASCII letters `A-Z`: enter English word composition (e.g. Cache, Swift, GitHub, API, macOS)
         if ch >= "A" && ch <= "Z" {
+            if rawInput.isEmpty && committedPrefix.isEmpty {
+                rollbackPartiallyDeletedPendingIfNeeded()
+            }
             dismissedContextForAutoRec = nil
             if panelMode == .nextPredict {
                 nextPredictions = []
@@ -641,6 +837,7 @@ public final class InputEngine: @unchecked Sendable {
                 finalizeCommit(text: fullCommit, pinyin: nil, triggerNextPrediction: false)
                 return .commit(fullCommit)
             } else {
+                confirmAllUneditedPendingCommits()
                 cancelPendingAndHidePredictions()
                 appendImmediateAutoSpaceTail(mapped)
                 if !isInSecureField && !WindowContextReader.isSystemSecureInputActive() {
@@ -660,6 +857,7 @@ public final class InputEngine: @unchecked Sendable {
             return .commit(fullCommit)
         }
 
+        confirmAllUneditedPendingCommits()
         cancelPendingAndHidePredictions()
         appendImmediateAutoSpaceTail(str)
         if !isInSecureField && !WindowContextReader.isSystemSecureInputActive() {
@@ -674,6 +872,7 @@ public final class InputEngine: @unchecked Sendable {
         if panelMode == .composing {
             return commitCandidate(at: selectedIndex)
         }
+        confirmAllUneditedPendingCommits()
         cancelPendingAndHidePredictions()
         appendImmediateAutoSpaceTail(" ")
         if !isInSecureField && !WindowContextReader.isSystemSecureInputActive() {
@@ -686,15 +885,18 @@ public final class InputEngine: @unchecked Sendable {
 
     private func handleEnter() -> KeyAction {
         if panelMode == .composing {
-            // Sogou classic behavior: Enter commits the raw English/ASCII input directly
+            // Sogou classic behavior: Enter commits the raw English/ASCII input directly.
+            // Still auto-space CJK ↔ English boundaries (`运行` + `mytool` -> `运行 mytool`),
+            // but NEVER insert a space between preceding English letters and raw Enter text (`T` + `est` -> `Test`)!
             let raw = committedPrefix + rawInput
-            let spaced = applyAutoSpacingIfNeeded(raw)
+            let spaced = applyAutoSpacingIfNeeded(raw, betweenEnglishWords: false)
             finalizeCommit(text: spaced, pinyin: nil, triggerNextPrediction: false, rawWordForHistory: raw)
             return .commit(spaced)
         }
         if panelMode == .nextPredict && !nextPredictions.isEmpty && settings.recommendAcceptKey == .enter {
             return commitCandidate(at: selectedIndex)
         }
+        confirmAllUneditedPendingCommits()
         cancelPendingAndHidePredictions()
         resetImmediateAutoSpaceBoundary()
         if !isInSecureField && !WindowContextReader.isSystemSecureInputActive() {
@@ -748,8 +950,9 @@ public final class InputEngine: @unchecked Sendable {
         if panelMode == .nextPredict {
             hideNextPredictions()
         }
+        handlePendingCommitBackspace()
         contextStore.handleBackspace()
-        if !immediateAutoSpaceTail.isEmpty { immediateAutoSpaceTail.removeLast() }
+        noteImmediateAutoSpaceBackspace()
         emitState()
         return .passThrough
     }
@@ -771,6 +974,7 @@ public final class InputEngine: @unchecked Sendable {
             emitState()
             return .handled
         }
+        noteHostCursorMoved()
         resetImmediateAutoSpaceBoundary()
         return .passThrough
     }
@@ -783,6 +987,7 @@ public final class InputEngine: @unchecked Sendable {
             }
             return .handled
         }
+        noteHostCursorMoved()
         resetImmediateAutoSpaceBoundary()
         if panelMode == .nextPredict {
             // Cursor is leaving its original position — dismiss recommendation bar and let host move caret!
@@ -797,11 +1002,13 @@ public final class InputEngine: @unchecked Sendable {
                 return commitCandidate(at: selectedIndex)
             }
             // Cursor is leaving its original position — dismiss recommendation bar and let host move caret!
+            noteHostCursorMoved()
             resetImmediateAutoSpaceBoundary()
             dismissPanel()
             return .passThrough
         }
         guard panelMode == .composing, !mergedCandidates.isEmpty else {
+            noteHostCursorMoved()
             resetImmediateAutoSpaceBoundary()
             return .passThrough
         }
@@ -834,7 +1041,12 @@ public final class InputEngine: @unchecked Sendable {
         panelMode = .composing
 
         let contextText = isInSecureField ? "" : contextStore.combinedLLMContext(extraSuffix: committedPrefix)
-        let englishCandidates = buildEnglishBaseCandidates(for: rawInput, context: contextText)
+        let unprioritized = activeUnprioritizedWords()
+        let englishCandidates = buildEnglishBaseCandidates(
+            for: rawInput,
+            context: contextText,
+            unprioritizedWords: unprioritized
+        )
 
         // Branch 1: Explicit English composition (started with Uppercase A-Z, CamelCase, or identifier with `-`/`_`)
         if isEnglishForced {
@@ -842,9 +1054,10 @@ public final class InputEngine: @unchecked Sendable {
             preferEnglishInCurrentInput = true
             preeditDisplay = committedPrefix.isEmpty ? rawInput : (committedPrefix + " " + rawInput)
             secondaryHint = "英文"
-            baseCandidates = englishCandidates.isEmpty
+            let rawEn = englishCandidates.isEmpty
                 ? [Candidate(text: rawInput, pinyin: rawInput.lowercased(), consumedInputLength: rawInput.count, consumedSyllables: 1, score: 8.0, source: .english, annotation: "EN")]
                 : englishCandidates
+            baseCandidates = applySessionSuppression(to: rawEn)
             mergedCandidates = baseCandidates
             if emit { emitState() }
             return
@@ -862,10 +1075,13 @@ public final class InputEngine: @unchecked Sendable {
             preeditDisplay = committedPrefix.isEmpty ? bestDisplay : (committedPrefix + " " + bestDisplay)
             secondaryHint = ""
 
+            let singleSyl = (segs.first?.spans.count == 1)
             zhCandidates = lexicon.generateCandidates(
                 segmentations: segs,
                 rawInputLength: rawInput.count,
-                maxCandidates: 240
+                maxCandidates: singleSyl ? 800 : 280,
+                pageSize: settings.pageSize,
+                unprioritizedWords: unprioritized
             )
             if let primary = segs.first {
                 let allNonLastComplete = primary.spans.dropLast().allSatisfy(\.isComplete)
@@ -885,21 +1101,94 @@ public final class InputEngine: @unchecked Sendable {
                 )
             }
             let primarySeg = PinyinSegmentation(spans: spans, cost: 0)
-            currentSegmentations = [primarySeg]
 
             let codeDisplay = decoded.formattedRawCode
             preeditDisplay = committedPrefix.isEmpty ? codeDisplay : (committedPrefix + " " + codeDisplay)
             secondaryHint = settings.showXiaoheFullPinyinHint ? decoded.decodedFullPinyinHint : ""
 
-            zhCandidates = lexicon.generateCandidates(
+            let xhSingleSyl = (primarySeg.spans.count == 1)
+            var xhCandidates = lexicon.generateCandidates(
                 segmentations: [primarySeg],
                 rawInputLength: rawInput.count,
-                maxCandidates: 240
+                maxCandidates: xhSingleSyl ? 800 : 280,
+                pageSize: settings.pageSize,
+                unprioritizedWords: unprioritized
             )
+
+            // Safety net: users often type full-pinyin letter sequences while Xiaohe is active
+            // (e.g. `woxiwanwanhou` intending wo'xi'wan'wan'hou). Xiaohe then mis-decodes as
+            // wa/nei/an/huo… and yields garbage 整句 like `我希瓦内按火山`, burying the real phrase.
+            // When the same raw string is also a clean full-pinyin segmentation, blend those
+            // candidates in and prefer the higher-quality path for ranking / LLM context.
+            let fpSegs = FullPinyinParser.segment(rawInput, maxPaths: 3)
+            let fpPrimary = fpSegs.first
+            let fpDiffersFromXiaohe = (fpPrimary?.spans.map(\.syllable) != primarySeg.spans.map(\.syllable))
+            let fpLooksClean = (fpPrimary?.isAllComplete == true)
+                && (fpPrimary?.spans.count ?? 0) >= 2
+                && rawInput.count >= 4
+                && fpDiffersFromXiaohe
+            var usedFullPinyinFallback = false
+            if fpLooksClean, let fpPrimary {
+                let fpSingle = (fpPrimary.spans.count == 1)
+                let fpCandidates = lexicon.generateCandidates(
+                    segmentations: fpSegs,
+                    rawInputLength: rawInput.count,
+                    maxCandidates: fpSingle ? 800 : 280,
+                    pageSize: settings.pageSize,
+                    unprioritizedWords: unprioritized
+                )
+                let xhTop = xhCandidates.first { $0.consumedInputLength == rawInput.count && $0.source != .rawInput }
+                let fpTop = fpCandidates.first { $0.consumedInputLength == rawInput.count && $0.source != .rawInput }
+                let xhHasIncomplete = decoded.hasTrailingPartial
+                    || decoded.tokens.contains { !$0.isComplete }
+                let preferFullPinyin = xhHasIncomplete
+                    || ((fpTop?.score ?? -99) > (xhTop?.score ?? -99) + 0.35)
+                    || (xhTop == nil && fpTop != nil)
+
+                if preferFullPinyin {
+                    usedFullPinyinFallback = true
+                    currentSegmentations = fpSegs
+                    // Recovered full-pinyin reading becomes the visible preedit; keep Xiaohe codes as hint
+                    // so power users still see what the shuangpin decoder thought.
+                    preeditDisplay = committedPrefix.isEmpty
+                        ? fpPrimary.displayString
+                        : (committedPrefix + " " + fpPrimary.displayString)
+                    secondaryHint = "小鹤原文 " + codeDisplay
+                    var merged: [Candidate] = []
+                    var seen = Set<String>()
+                    for c in fpCandidates where seen.insert(c.text).inserted { merged.append(c) }
+                    for c in xhCandidates where seen.insert(c.text).inserted { merged.append(c) }
+                    xhCandidates = merged
+                } else if let fpTop, (fpTop.score + 0.15) >= (xhTop?.score ?? -99) {
+                    // Paths are close: keep Xiaohe primary segmentation but surface FP phrases early.
+                    var merged: [Candidate] = []
+                    var seen = Set<String>()
+                    let xhLead = xhCandidates.prefix(2)
+                    for c in xhLead where seen.insert(c.text).inserted { merged.append(c) }
+                    for c in fpCandidates.prefix(6) where seen.insert(c.text).inserted { merged.append(c) }
+                    for c in xhCandidates.dropFirst(xhLead.count) where seen.insert(c.text).inserted {
+                        merged.append(c)
+                    }
+                    for c in fpCandidates.dropFirst(6) where seen.insert(c.text).inserted {
+                        merged.append(c)
+                    }
+                    xhCandidates = merged
+                    if secondaryHint.isEmpty || secondaryHint == decoded.decodedFullPinyinHint {
+                        secondaryHint = decoded.decodedFullPinyinHint + " · 全拼"
+                    }
+                }
+            }
+
+            if !usedFullPinyinFallback {
+                currentSegmentations = [primarySeg]
+            }
+            zhCandidates = xhCandidates
+
             let allNonLastValid = decoded.tokens.dropLast().allSatisfy(\.isComplete)
             let validPairStructure = allNonLastValid && (rawInput.count % 2 == 1 || (decoded.tokens.last?.isComplete ?? false))
             let hasRealFullMatch = zhCandidates.contains { $0.consumedInputLength == rawInput.count && $0.source != .rawInput }
-            isCleanChinese = validPairStructure && (hasRealFullMatch || rawInput.count <= 2)
+            isCleanChinese = (validPairStructure && (hasRealFullMatch || rawInput.count <= 2))
+                || (usedFullPinyinFallback && hasRealFullMatch)
         }
 
         let isAllCompleteChinese = currentSegmentations.first?.isAllComplete ?? false
@@ -940,38 +1229,30 @@ public final class InputEngine: @unchecked Sendable {
                 secondaryHint = "中/英"
             }
         } else if rawInput.count >= 2 && !englishCandidates.isEmpty {
-            // Keep Chinese Page 1 clean for valid syllables (don't let `DES` crowd out `的/得/地` on `de`!):
-            // place eligible English / task words cleanly AFTER the top 3 Chinese candidates!
+            // Mix ~1/4 English into the early window; Chinese stays strictly frequency-sorted.
             let eligibleEn = englishCandidates.filter { cand in
                 guard cand.source != .rawInput else { return false }
                 if cand.annotation == "任务词" {
-                    // For 2-letter valid Chinese syllables (`de`, `da`, `wo`), only surface an exact 2-letter
-                    // task word or keep partial prefixes like `DES` politely behind top 3 Chinese chars
                     return true
                 }
                 if rawInput.count >= 3 { return true }
                 return cand.text.lowercased() == lowRaw && ["ok", "ai", "pr", "ui", "ux", "pm", "qa", "rd", "fe", "be", "db", "os", "io", "id", "ip", "go", "js", "ts", "ci", "cd", "mr", "cr"].contains(lowRaw)
             }
             if !eligibleEn.isEmpty {
-                var combined: [Candidate] = []
-                var seen = Set<String>()
-                let leadingChineseCount = (rawInput.count <= 2) ? 3 : 2
-                for zc in zhCandidates.prefix(leadingChineseCount) where seen.insert(zc.text).inserted {
-                    combined.append(zc)
-                }
-                for ec in eligibleEn.prefix(1) where seen.insert(ec.text).inserted {
-                    combined.append(ec)
-                }
-                for zc in zhCandidates.dropFirst(leadingChineseCount) where seen.insert(zc.text).inserted {
-                    combined.append(zc)
-                }
-                baseCandidates = combined
+                let window = max(settings.pageSize, min(27, settings.pageSize * 3))
+                baseCandidates = Self.interleaveFrequencyChinese(
+                    withAuxiliary: Array(eligibleEn.prefix(max(1, window / 4))),
+                    chinese: zhCandidates,
+                    windowSize: isCleanChinese ? window : max(4, settings.pageSize + 1)
+                )
             } else {
                 baseCandidates = zhCandidates
             }
         } else {
             baseCandidates = zhCandidates
         }
+
+        baseCandidates = applySessionSuppression(to: baseCandidates)
 
         if baseCandidates.isEmpty {
             baseCandidates = [
@@ -990,7 +1271,11 @@ public final class InputEngine: @unchecked Sendable {
         if emit { emitState() }
     }
 
-    private func buildEnglishBaseCandidates(for raw: String, context: String) -> [Candidate] {
+    private func buildEnglishBaseCandidates(
+        for raw: String,
+        context: String,
+        unprioritizedWords: Set<String> = []
+    ) -> [Candidate] {
         guard !raw.isEmpty else { return [] }
         let sylCount = max(1, currentSegmentations.first?.spans.count ?? 1)
         var results: [Candidate] = []
@@ -1023,9 +1308,11 @@ public final class InputEngine: @unchecked Sendable {
         // 1. Task-context English words/identifiers (e.g. `lldb-rpc-server`, `SmartPinyinIM`, `KVCache`)
         // Keep base score calibrated below high-frequency Chinese characters (`的` ~ 12.0) and user-learned
         // words so normal Chinese typing & user frequency ALWAYS beat accidental lowercase prefix collisions!
+        // Skip any word that was recently rolled back or explicitly deleted by the user in this session.
         let lowRaw = raw.lowercased()
-        for cw in LexiconStore.extractContextEnglishWords(from: context, prefix: raw, limit: 4) {
+        for cw in LexiconStore.extractContextEnglishWords(from: context, prefix: raw, limit: 6) {
             let low = cw.lowercased()
+            guard !isSuppressed(word: cw) else { continue }
             if seenLower.insert(low).inserted {
                 let isExact = (low == lowRaw)
                 let taskScore: Double
@@ -1043,17 +1330,19 @@ public final class InputEngine: @unchecked Sendable {
                     source: .english,
                     annotation: "任务词"
                 ))
+                if results.count >= 5 { break }
             }
         }
 
-        // 2. Offline English lexicon + user history
-        let entries = lexicon.lookupEnglish(prefix: raw, limit: 8)
+        // 2. Offline English lexicon + calibrated user history
+        let entries = lexicon.lookupEnglish(prefix: raw, limit: 8, unprioritizedWords: unprioritizedWords)
         for e in entries {
             let cased = applyUserCasing(e.word)
             let low = cased.lowercased()
             if seenLower.insert(low).inserted {
-                let exactBonus = (low == raw.lowercased()) ? 2.0 : 0.0
-                let score = log10(max(1.0, e.freq)) + 4.5 + exactBonus + (e.isUserWord ? 1.5 : 0.0)
+                let exactBonus = (low == raw.lowercased() && !e.isNovelProbationary) ? 2.0 : 0.0
+                let probPenalty = e.isNovelProbationary ? -2.2 : 0.0
+                let score = log10(max(1.0, e.freq)) + 4.5 + exactBonus + (e.isUserWord ? 1.0 : 0.0) + probPenalty
                 results.append(Candidate(
                     text: cased,
                     pinyin: low,
@@ -1094,14 +1383,33 @@ public final class InputEngine: @unchecked Sendable {
     /// Call whenever the caret moves to a new line, new input field, or jumps via mouse/arrows/shortcuts.
     public func resetImmediateAutoSpaceBoundary() {
         immediateAutoSpaceTail = ""
+        didBackspaceIntoEnglishToken = false
+    }
+
+    private func noteImmediateAutoSpaceBackspace() {
+        if !immediateAutoSpaceTail.isEmpty {
+            immediateAutoSpaceTail.removeLast()
+        }
+        if let last = immediateAutoSpaceTail.unicodeScalars.last,
+           Self.isASCIILetter(last) || Self.isASCIIDigit(last) {
+            didBackspaceIntoEnglishToken = true
+        } else {
+            didBackspaceIntoEnglishToken = false
+        }
     }
 
     private func updateImmediateAutoSpaceTail(from surroundingText: String) {
+        let newTail: String
         if let lastNL = surroundingText.lastIndex(where: { $0 == "\n" || $0 == "\r" }) {
             let after = surroundingText[surroundingText.index(after: lastNL)...]
-            immediateAutoSpaceTail = String(after.suffix(32))
+            newTail = String(after.suffix(32))
         } else {
-            immediateAutoSpaceTail = String(surroundingText.suffix(32))
+            newTail = String(surroundingText.suffix(32))
+        }
+        // Preserve `didBackspaceIntoEnglishToken` when routine pre-keystroke host sync echoes the same tail.
+        if newTail != immediateAutoSpaceTail {
+            immediateAutoSpaceTail = newTail
+            didBackspaceIntoEnglishToken = false
         }
     }
 
@@ -1117,13 +1425,31 @@ public final class InputEngine: @unchecked Sendable {
         }
     }
 
+    /// Common 2-letter standalone English words (lowercase or capitalized).
+    private static let standaloneTwoLetterWords: Set<String> = [
+        "am", "an", "as", "at", "be", "by", "do", "go", "he", "hi",
+        "if", "in", "is", "it", "me", "my", "no", "of", "oh", "ok",
+        "on", "or", "so", "to", "up", "us", "we"
+    ]
+
+    /// Pure English inflectional/derivational suffixes that must never be split off from a preceding English stem
+    /// when lowercase (e.g. `Test` + `ing` -> `Testing`, `Te` + `st` -> `Test`, `Docker` + `ed` -> `Dockered`).
+    private static let englishSuffixFragments: Set<String> = [
+        "ed", "er", "es", "ly", "st", "th", "ing", "est", "ext", "tion", "sion", "ment", "ness"
+    ]
+
     /// Determine whether a single half-width space should be inserted between the preceding same-line text
     /// and `nextText`.
     /// Rules:
     /// - Start of line / empty field / after newline, click, focus change, or cursor jump: NEVER
     /// - CJK → English letter (`使用` + `Swift` / `Qwen2.5`): YES (`使用 Swift`, `支持 Qwen2.5`)
     /// - English word (including mixed alphanumeric like `GPT4` / `Qwen2.5`) → CJK: YES (`Swift 开发`, `Qwen2.5 模型`)
-    /// - English word → English word (when committing whole words in Chinese mode, e.g. `Docker` + `build`): YES (`Docker build`)
+    /// - English → English (ONLY on candidate-box selection, never on Enter):
+    ///   - Never after Backspace into an English token (`Testing` -> Backspace×3 -> `Test` + `ed` -> `Tested`)
+    ///   - Never for 1-letter prefixes (`T` + `est` -> `Test`) or pure lowercase suffixes (`Test` + `ing` -> `Testing`)
+    ///   - Never when a 2-letter non-acronym prefix combines with `next` into a known word (`Te` + `st` -> `Test`, `in` + `put` -> `input`)
+    ///   - YES for TitleCase / Acronym boundaries (`Test` + `Case` -> `Test Case`, `API` + `Server` -> `API Server`)
+    ///   - YES when both sides are standalone English words committed from separate candidate boxes (`Docker` + `build`, `code` + `base`)
     /// - Pure digits ↔ CJK (`2026年`, `下午3点`, `第1章`): NO
     /// - Existing whitespace, punctuation (`/` `.` `-` `_` `(`), or secure/password field: NO
     private func shouldInsertAutoSpace(before nextText: String, betweenEnglishWords: Bool = true) -> Bool {
@@ -1154,16 +1480,78 @@ public final class InputEngine: @unchecked Sendable {
             return true
         }
 
-        // Case 3: Preceded by an English word, followed by another committed English word (e.g. `Docker` + `build`)
+        // Case 3: English word → English word (candidate selection only; never raw Enter)
         if betweenEnglishWords && prevIsEnglishWordEnd && Self.isASCIILetter(firstScalar) {
+            let prevToken = Self.trailingASCIIToken(in: prev)
+            return shouldInsertSpaceBetweenEnglish(prevToken: prevToken, nextWord: nextText)
+        }
+
+        return false
+    }
+
+    private func shouldInsertSpaceBetweenEnglish(prevToken: String, nextWord: String) -> Bool {
+        // 0. Never split when user just backspaced into the preceding English token
+        if didBackspaceIntoEnglishToken { return false }
+
+        // 1. 1-letter prefix (`T`, `A`, `I`) or 1-letter suffix (`s`) -> never split
+        guard prevToken.count >= 2, nextWord.count >= 2 else { return false }
+
+        // 2. Pure lowercase inflectional/BPE suffix fragments (`ing`, `ed`, `st`, `est`, `ext`, ...) -> never split
+        let nextLow = nextWord.lowercased()
+        if nextWord == nextLow && Self.englishSuffixFragments.contains(nextLow) {
+            return false
+        }
+
+        let prevIsAllCaps = Self.isAllCapsAcronym(prevToken)
+
+        // 3. 2-letter non-acronym prefix that combines with `next` into a real dictionary word
+        //    (e.g. `Te` + `st` = `test`, `in` + `put` = `input`, `to` + `day` = `today`) -> single word
+        if prevToken.count == 2 && !prevIsAllCaps && lexicon.hasExactEnglishWord(prevToken + nextWord) {
+            return false
+        }
+
+        // 4. TitleCase / Acronym word boundary across two separate candidate commits
+        //    (e.g. `Test` + `Case` -> `Test Case`, `API` + `Server` -> `API Server`, `use` + `Swift` -> `use Swift`)
+        let prevStartsUpper = prevToken.first?.isUppercase == true
+        let nextStartsUpper = nextWord.first?.isUppercase == true
+        if nextStartsUpper && ((prevStartsUpper && prevToken.count >= 3) || prevIsAllCaps || isStandaloneEnglishWord(prevToken)) {
+            return true
+        }
+
+        // 5. Two independent standalone English words across separate candidate boxes
+        //    (e.g. `Docker` + `build`, `git` + `push`, `code` + `base` when committed separately)
+        if isStandaloneEnglishWord(prevToken) && isStandaloneEnglishWord(nextWord) {
             return true
         }
 
         return false
     }
 
-    private func applyAutoSpacingIfNeeded(_ text: String) -> String {
-        shouldInsertAutoSpace(before: text, betweenEnglishWords: true) ? (" " + text) : text
+    private func isStandaloneEnglishWord(_ token: String) -> Bool {
+        guard token.count >= 2, token.allSatisfy(\.isASCII) else { return false }
+        if Self.isAllCapsAcronym(token) { return true }
+        let low = token.lowercased()
+        if token.count == 2 {
+            return Self.standaloneTwoLetterWords.contains(low)
+        }
+        // Alphanumeric version/model identifiers (`Qwen2.5`, `GPT4`, `Swift6`) count as complete words
+        if token.contains(where: \.isLetter) && token.contains(where: \.isNumber) {
+            return true
+        }
+        if token == low && Self.englishSuffixFragments.contains(low) {
+            return false
+        }
+        return lexicon.hasExactEnglishWord(low)
+    }
+
+    private static func isAllCapsAcronym(_ token: String) -> Bool {
+        guard token.count >= 2 else { return false }
+        return token.contains(where: \.isUppercase)
+            && token.allSatisfy { $0.isUppercase || $0.isNumber }
+    }
+
+    private func applyAutoSpacingIfNeeded(_ text: String, betweenEnglishWords: Bool = true) -> String {
+        shouldInsertAutoSpace(before: text, betweenEnglishWords: betweenEnglishWords) ? (" " + text) : text
     }
 
     private static func isCJKUnified(_ s: UnicodeScalar) -> Bool {
@@ -1176,6 +1564,33 @@ public final class InputEngine: @unchecked Sendable {
 
     private static func isASCIIDigit(_ s: UnicodeScalar) -> Bool {
         s.value >= 48 && s.value <= 57
+    }
+
+    /// Extract the trailing contiguous ASCII word/identifier token (e.g. `使用 Docker` -> `Docker`, `Qwen2.5` -> `Qwen2.5`).
+    private static func trailingASCIIToken(in text: String) -> String {
+        var scalars: [UnicodeScalar] = []
+        for scalar in text.unicodeScalars.reversed() {
+            if isASCIILetter(scalar) || isASCIIDigit(scalar) || scalar == "." || scalar == "_" || scalar == "-" {
+                scalars.append(scalar)
+            } else {
+                break
+            }
+        }
+        scalars.reverse()
+        return String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: CharacterSet(charactersIn: "._-"))
+    }
+
+    private static func isWholeEnglishWordCandidate(_ cand: Candidate, text: String) -> Bool {
+        guard text.count >= 2, text.allSatisfy(\.isASCII),
+              let first = text.unicodeScalars.first, isASCIILetter(first) else {
+            return false
+        }
+        switch cand.source {
+        case .english, .llmEnglish, .userHistory:
+            return true
+        default:
+            return false
+        }
     }
 
     /// Returns true if the trailing contiguous ASCII identifier (e.g. `Qwen2.5`, `GPT4`) contains at least one letter,
@@ -1198,8 +1613,13 @@ public final class InputEngine: @unchecked Sendable {
         if panelMode == .nextPredict {
             guard index >= 0 && index < nextPredictions.count else { return .handled }
             let picked = nextPredictions[index]
-            let spaced = applyAutoSpacingIfNeeded(picked.text)
-            finalizeCommit(text: spaced, pinyin: picked.pinyin.isEmpty ? nil : picked.pinyin, rawWordForHistory: picked.text)
+            let isWholeEn = Self.isWholeEnglishWordCandidate(picked, text: picked.text)
+            let spaced = applyAutoSpacingIfNeeded(picked.text, betweenEnglishWords: isWholeEn)
+            finalizeCommit(
+                text: spaced,
+                pinyin: picked.pinyin.isEmpty ? nil : picked.pinyin,
+                rawWordForHistory: picked.text
+            )
             return .commit(spaced)
         }
 
@@ -1218,14 +1638,15 @@ public final class InputEngine: @unchecked Sendable {
             committedPrefix += picked.text
             if !picked.pinyin.isEmpty {
                 committedPinyinPrefix.append(picked.pinyin)
-                lexicon.recordUsage(word: picked.text, pinyin: picked.pinyin)
+                // Do NOT write to `user_words` mid-composition! Wait for final commit + survival confirmation
+                // so partial mis-picks undone via Backspace never pollute the personal dictionary.
             }
             committedRawHistory.append((picked.text, consumedRaw, picked.pinyin))
             rawInput = remaining
 
             if rawInput.isEmpty {
                 let rawWord = committedPrefix
-                let spacedWord = applyAutoSpacingIfNeeded(rawWord)
+                let spacedWord = applyAutoSpacingIfNeeded(rawWord, betweenEnglishWords: false)
                 let finalPinyin = committedPinyinPrefix.joined(separator: "'")
                 finalizeCommit(text: spacedWord, pinyin: finalPinyin.isEmpty ? nil : finalPinyin, rawWordForHistory: rawWord)
                 return .commit(spacedWord)
@@ -1236,7 +1657,8 @@ public final class InputEngine: @unchecked Sendable {
         } else {
             // Full commit
             let rawWord = committedPrefix + picked.text
-            let spacedWord = applyAutoSpacingIfNeeded(rawWord)
+            let isWholeEn = committedPrefix.isEmpty && Self.isWholeEnglishWordCandidate(picked, text: rawWord)
+            let spacedWord = applyAutoSpacingIfNeeded(rawWord, betweenEnglishWords: isWholeEn)
             let finalPinyin: String?
             if !picked.pinyin.isEmpty {
                 let allPinyin = (committedPinyinPrefix + [picked.pinyin]).joined(separator: "'")
@@ -1244,7 +1666,11 @@ public final class InputEngine: @unchecked Sendable {
             } else {
                 finalPinyin = nil
             }
-            finalizeCommit(text: spacedWord, pinyin: finalPinyin, rawWordForHistory: rawWord)
+            finalizeCommit(
+                text: spacedWord,
+                pinyin: finalPinyin,
+                rawWordForHistory: rawWord
+            )
             return .commit(spacedWord)
         }
     }
@@ -1259,11 +1685,18 @@ public final class InputEngine: @unchecked Sendable {
         llmClient.cancelQueuedPredictions()
         predictionGeneration &+= 1
 
+        // Prior unedited commits survived long enough for the user to compose & commit the next word -> confirm them!
+        confirmAllUneditedPendingCommits()
+
         let secureNow = isInSecureField || WindowContextReader.isSystemSecureInputActive()
         if !secureNow {
-            let wordToLearn = rawWordForHistory ?? text.trimmingCharacters(in: .whitespaces)
+            let prevEndsWithAscii = immediateAutoSpaceTail.unicodeScalars.last.map(Self.isASCIILetter) ?? false
+            recordTypedText(text, continuingEnglishWord: prevEndsWithAscii)
+            let wordToLearn = (rawWordForHistory ?? text).trimmingCharacters(in: .whitespaces)
             if let pinyin, !pinyin.isEmpty, !wordToLearn.isEmpty, wordToLearn.count <= 32 {
-                lexicon.recordUsage(word: wordToLearn, pinyin: pinyin)
+                // Stage in survival-confirmation buffer instead of writing immediately:
+                // confirmed on next commit / punctuation / Enter / 4s idle, or rolled back on Backspace within 8s!
+                enqueuePendingCommit(word: wordToLearn, insertedText: text, pinyin: pinyin)
             }
             // Scrub any accidental secret patterns before retaining in task context memory,
             // preserving leading/trailing whitespace boundaries cleanly!
@@ -1272,6 +1705,7 @@ public final class InputEngine: @unchecked Sendable {
                 contextStore.appendCommitted(safeText)
             }
             appendImmediateAutoSpaceTail(text)
+            didBackspaceIntoEnglishToken = false
         } else {
             resetImmediateAutoSpaceBoundary()
         }
@@ -1307,235 +1741,23 @@ public final class InputEngine: @unchecked Sendable {
         }
     }
 
-    private func shouldTriggerNextPrediction(after committed: String) -> Bool {
-        guard !committed.isEmpty else { return false }
-        let trimmed = committed.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let lastScalar = committed.unicodeScalars.last else { return false }
-        // Never trigger next-input recommendations after punctuation, symbols, spaces, or newlines
-        if CharacterSet.whitespacesAndNewlines.contains(lastScalar)
-            || CharacterSet.punctuationCharacters.contains(lastScalar)
-            || CharacterSet.symbols.contains(lastScalar) {
-            return false
-        }
-        return true
-    }
+    // MARK: - Typing Statistics Recording
 
-    private func hideNextPredictions() {
-        pendingLLMTask?.cancel()
-        nextPredictions = []
-        if panelMode == .nextPredict {
-            panelMode = .hidden
-            selectedIndex = 0
-            llmStatus.isPredicting = false
-            emitState()
+    private func recordTypedText(_ text: String, continuingEnglishWord: Bool) {
+        let counts = TypingStatsStore.countChineseAndEnglish(
+            in: text,
+            continuingPreviousEnglishWord: continuingEnglishWord
+        )
+        if counts.zhChars > 0 || counts.enWords > 0 {
+            typingStats.record(zhChars: counts.zhChars, enWords: counts.enWords, on: statsDateProvider())
         }
     }
 
-    // MARK: - Layer 2: Local Offline MLX LLM Prediction
-
-    private func scheduleLLMPinyinPrediction(emitStatus: Bool = true) {
-        guard settings.enableLLMPrediction, !isInSecureField, !WindowContextReader.isSystemSecureInputActive() else { return }
-        pendingLLMTask?.cancel()
-        llmClient.cancelQueuedPredictions()
-        predictionGeneration &+= 1
-        let gen = predictionGeneration
-
-        let taskId = contextStore.currentTaskId
-        let contextText = contextStore.combinedLLMContext(extraSuffix: committedPrefix)
-        let scheme = settings.scheme
-        let raw = rawInput
-        let segs = currentSegmentations
-        let base = baseCandidates
-        let rawLen = raw.count
-        let enMode = isEnglishForced
-        let prefEn = preferEnglishInCurrentInput
-
-        llmStatus.isPredicting = true
-        if emitStatus { emitState() }
-
-        pendingLLMTask = Task { [weak self] in
-            // 65ms burst debounce coalesces rapid touch-typing (8-12 keys/sec) so MLX runs once per pause
-            // while Layer 1 updates the candidate bar instantaneously (< 1ms) on every single keystroke!
-            try? await Task.sleep(nanoseconds: 65_000_000)
-            guard !Task.isCancelled, let self else { return }
-
-            let segSyllables = segs.prefix(3).map { $0.spans.map(\.syllable) }
-            let segFlags = segs.prefix(3).map { $0.spans.map(\.isComplete) }
-
-            let resp = await self.llmClient.predictPinyin(
-                taskId: taskId,
-                context: contextText,
-                scheme: scheme,
-                rawInput: raw,
-                segmentations: segSyllables,
-                isCompleteFlags: segFlags,
-                baseCandidates: base,
-                maxResults: 10,
-                englishMode: enMode,
-                preferEnglish: prefEn
-            )
-
-            await MainActor.run {
-                guard self.predictionGeneration == gen, self.panelMode == .composing else { return }
-                self.llmStatus.isPredicting = false
-
-                guard let resp, resp.ok else {
-                    self.llmStatus.connected = false
-                    self.emitState()
-                    return
-                }
-
-                self.llmStatus.connected = true
-                self.llmStatus.lastLatencyMs = resp.latencyMs
-                if resp.kvCacheHit {
-                    self.llmStatus.kvCacheHits += 1
-                }
-
-                self.mergeLLMCandidates(resp.candidates, rawInputLength: rawLen, primarySpans: segs.first?.spans ?? [])
-                self.emitState()
-            }
-        }
-    }
-
-    private func mergeLLMCandidates(
-        _ llmItems: [LLMClient.PredictedItem],
-        rawInputLength: Int,
-        primarySpans: [PinyinSpan]
-    ) {
-        guard !llmItems.isEmpty else { return }
-
-        var byText: [String: Candidate] = [:]
-        for c in baseCandidates {
-            byText[c.text] = c
-        }
-
-        var promoted: [Candidate] = []
-        var seen = Set<String>()
-
-        for item in llmItems {
-            guard !item.text.isEmpty, seen.insert(item.text).inserted else { continue }
-            let existing = byText[item.text]
-            let consumedLen: Int
-            let consumedSyls: Int
-            if let existing {
-                consumedLen = existing.consumedInputLength
-                consumedSyls = existing.consumedSyllables
-            } else if let sylCount = item.consumedSyllables, sylCount > 0, sylCount <= primarySpans.count {
-                consumedSyls = sylCount
-                consumedLen = primarySpans[sylCount - 1].end
-            } else {
-                consumedLen = rawInputLength
-                consumedSyls = primarySpans.count
-            }
-
-            let source: CandidateSource
-            if item.source == "llm_english" {
-                source = .llmEnglish
-            } else if item.source == "llm_generated" {
-                source = .llmGenerated
-            } else {
-                source = .llmReranked
-            }
-            let defaultBadge: String
-            switch source {
-            case .llmEnglish: defaultBadge = "AI·EN"
-            case .llmGenerated: defaultBadge = "AI预测"
-            default: defaultBadge = "AI"
-            }
-            let badge = item.annotation ?? defaultBadge
-
-            let finalConsumedLen = (source == .llmEnglish) ? rawInputLength : consumedLen
-
-            promoted.append(Candidate(
-                text: item.text,
-                pinyin: item.pinyin.isEmpty ? (existing?.pinyin ?? "") : item.pinyin,
-                consumedInputLength: finalConsumedLen,
-                consumedSyllables: consumedSyls,
-                score: item.score,
-                source: source,
-                annotation: badge
-            ))
-        }
-
-        var merged = promoted
-        for c in baseCandidates where seen.insert(c.text).inserted {
-            merged.append(c)
-        }
-        mergedCandidates = merged
-    }
-
-    private func scheduleLLMNextPrediction(debounceMs: UInt64 = 0, force: Bool = false) {
-        guard settings.enableLLMPrediction && settings.enableNextInputPrediction else { return }
+    public func flushEnglishModeWordIfNeeded() {
+        guard englishModeWordHasLetter else { return }
+        englishModeWordHasLetter = false
         guard !isInSecureField && !WindowContextReader.isSystemSecureInputActive() else { return }
-        let typedCheck = contextStore.currentContextText()
-        let contextText = contextStore.combinedLLMContext()
-        guard !contextText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        if !force && dismissedContextForAutoRec == typedCheck {
-            return
-        }
-
-        pendingLLMTask?.cancel()
-        predictionGeneration &+= 1
-        let gen = predictionGeneration
-
-        let taskId = contextStore.currentTaskId
-
-        llmStatus.isPredicting = true
-        emitState()
-
-        pendingLLMTask = Task { [weak self] in
-            if debounceMs > 0 {
-                try? await Task.sleep(nanoseconds: debounceMs * 1_000_000)
-                guard !Task.isCancelled else { return }
-            }
-            guard let self else { return }
-            let resp = await self.llmClient.predictNext(
-                taskId: taskId,
-                context: contextText,
-                maxResults: self.settings.pageSize
-            )
-
-            await MainActor.run {
-                guard self.predictionGeneration == gen,
-                      self.rawInput.isEmpty,
-                      self.committedPrefix.isEmpty,
-                      !self.isInSecureField,
-                      (force || self.dismissedContextForAutoRec != typedCheck) else { return }
-                self.llmStatus.isPredicting = false
-                guard let resp, resp.ok, !resp.predictions.isEmpty else {
-                    if resp == nil {
-                        self.llmStatus.connected = false
-                    }
-                    self.emitState()
-                    return
-                }
-
-                self.llmStatus.connected = true
-                self.llmStatus.lastLatencyMs = resp.latencyMs
-                if resp.kvCacheHit {
-                    self.llmStatus.kvCacheHits += 1
-                }
-
-                self.nextPredictions = resp.predictions.map { item in
-                    let src: CandidateSource = (item.source == "llm_english") ? .llmEnglish : .llmNextPredict
-                    return Candidate(
-                        text: item.text,
-                        pinyin: item.pinyin,
-                        consumedInputLength: 0,
-                        consumedSyllables: 0,
-                        score: item.score,
-                        source: src,
-                        annotation: item.annotation ?? (src == .llmEnglish ? "AI·EN" : "AI推荐")
-                    )
-                }
-                self.selectedIndex = 0
-                self.panelMode = .nextPredict
-                let acceptBadge = self.settings.effectiveAcceptKeyBadge
-                self.preeditDisplay = "✨ AI 自动推荐（\(acceptBadge) 采纳 / 数字键选择 / 直接打字继续）"
-                self.secondaryHint = ""
-                self.emitState()
-            }
-        }
+        typingStats.record(zhChars: 0, enWords: 1, on: statsDateProvider())
     }
 
     // MARK: - Smart Chinese Punctuation
@@ -1585,7 +1807,7 @@ public final class InputEngine: @unchecked Sendable {
         suppressSettingsSave = false
     }
 
-    private func emitState() {
+    func emitState() {
         onStateChanged?(currentSnapshot)
     }
 

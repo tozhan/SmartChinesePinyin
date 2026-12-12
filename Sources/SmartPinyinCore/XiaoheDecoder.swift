@@ -18,7 +18,6 @@ public struct XiaoheDecodeResult: Equatable, Sendable {
     public let tokens: [XiaoheToken]
     /// Complete decoded syllables plus optional partial trailing prefix.
     public var syllables: [String] { tokens.map(\.pinyin) }
-    public var completeSyllables: [String] { tokens.filter(\.isComplete).map(\.pinyin) }
     public var hasTrailingPartial: Bool { tokens.last.map { !$0.isComplete } ?? false }
     public var trailingPartial: String? {
         guard let last = tokens.last, !last.isComplete else { return nil }
@@ -194,11 +193,6 @@ public enum XiaoheDecoder {
     /// Encode a single Mandarin syllable into its 2-letter Xiaohe code.
     public static func encodeSyllable(_ syllable: String) -> String? {
         syllableToCode[PinyinTable.normalizeSyllable(syllable)]
-    }
-
-    /// Encode a sequence of syllables into a Xiaohe Shuangpin string.
-    public static func encodeSyllables(_ syllables: [String]) -> String {
-        syllables.compactMap { encodeSyllable($0) }.joined()
     }
 
     /// Decode a full raw Xiaohe Shuangpin input stream into tokens.

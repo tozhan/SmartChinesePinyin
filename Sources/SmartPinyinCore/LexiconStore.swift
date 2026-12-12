@@ -13,6 +13,10 @@ public final class LexiconStore: @unchecked Sendable {
     private var stmtExactDB: OpaquePointer?
     private var stmtExactUser: OpaquePointer?
     private var stmtUpsertUser: OpaquePointer?
+    private var stmtLookupUserPair: OpaquePointer?
+    private var stmtUpdateUserReject: OpaquePointer?
+    private var stmtDeleteUserPair: OpaquePointer?
+    private var stmtDeleteUserWordOnly: OpaquePointer?
     private var stmtPrefixDB: OpaquePointer?
     private var stmtInitialsDB: OpaquePointer?
     private var stmtInitialsUser: OpaquePointer?
@@ -47,6 +51,26 @@ public final class LexiconStore: @unchecked Sendable {
         }
 
         public var totalDiskBytes: Int64 { dbFileBytes + walFileBytes }
+    }
+
+    /// Snapshot of a single entry in the local writable personal dictionary (`user_words`).
+    public struct UserWordRecord: Identifiable, Equatable, Sendable {
+        public var id: String { "\(word)|\(pinyin)" }
+        public let word: String
+        public let pinyin: String
+        public let count: Int
+        public let rejectCount: Int
+        public let lastUsed: Date
+        public let isEnglish: Bool
+
+        public init(word: String, pinyin: String, count: Int, rejectCount: Int, lastUsed: Date, isEnglish: Bool) {
+            self.word = word
+            self.pinyin = pinyin
+            self.count = count
+            self.rejectCount = rejectCount
+            self.lastUsed = lastUsed
+            self.isEnglish = isEnglish
+        }
     }
 
     public private(set) var isLoaded: Bool = false
@@ -134,15 +158,24 @@ public final class LexiconStore: @unchecked Sendable {
 
     private func prepareUserStatements() {
         if let userDB {
-            sqlite3_prepare_v2(userDB, "SELECT word, pinyin, count FROM user_words WHERE pinyin = ?1 ORDER BY count DESC, last_used DESC LIMIT ?2;", -1, &stmtExactUser, nil)
-            sqlite3_prepare_v2(userDB, "INSERT INTO user_words (word, pinyin, initials, count, last_used) VALUES (?1, ?2, ?3, 1, ?4) ON CONFLICT(word, pinyin) DO UPDATE SET count = count + 1, last_used = excluded.last_used;", -1, &stmtUpsertUser, nil)
-            sqlite3_prepare_v2(userDB, "SELECT word, pinyin, count FROM user_words WHERE initials = ?1 ORDER BY count DESC LIMIT ?2;", -1, &stmtInitialsUser, nil)
-            sqlite3_prepare_v2(userDB, "SELECT word, pinyin, count FROM user_words WHERE initials = '__en__' AND pinyin >= ?1 AND pinyin < ?2 ORDER BY (pinyin = ?1) DESC, count DESC, last_used DESC LIMIT ?3;", -1, &stmtEnglishUser, nil)
+            sqlite3_prepare_v2(userDB, "SELECT word, pinyin, count, last_used, reject_count FROM user_words WHERE pinyin = ?1 ORDER BY count DESC, last_used DESC LIMIT ?2;", -1, &stmtExactUser, nil)
+            sqlite3_prepare_v2(userDB, "INSERT INTO user_words (word, pinyin, initials, count, last_used, reject_count) VALUES (?1, ?2, ?3, 1, ?4, 0) ON CONFLICT(word, pinyin) DO UPDATE SET count = count + 1, last_used = excluded.last_used, reject_count = CASE WHEN reject_count > 0 THEN reject_count - 1 ELSE 0 END;", -1, &stmtUpsertUser, nil)
+            sqlite3_prepare_v2(userDB, "SELECT count, last_used, reject_count FROM user_words WHERE word = ?1 AND pinyin = ?2 LIMIT 1;", -1, &stmtLookupUserPair, nil)
+            sqlite3_prepare_v2(userDB, "UPDATE user_words SET reject_count = ?3 WHERE word = ?1 AND pinyin = ?2;", -1, &stmtUpdateUserReject, nil)
+            sqlite3_prepare_v2(userDB, "DELETE FROM user_words WHERE word = ?1 AND pinyin = ?2;", -1, &stmtDeleteUserPair, nil)
+            sqlite3_prepare_v2(userDB, "DELETE FROM user_words WHERE word = ?1;", -1, &stmtDeleteUserWordOnly, nil)
+            sqlite3_prepare_v2(userDB, "SELECT word, pinyin, count, last_used, reject_count FROM user_words WHERE initials = ?1 ORDER BY count DESC, last_used DESC LIMIT ?2;", -1, &stmtInitialsUser, nil)
+            sqlite3_prepare_v2(userDB, "SELECT word, pinyin, count, last_used, reject_count FROM user_words WHERE initials = '__en__' AND pinyin >= ?1 AND pinyin < ?2 ORDER BY (pinyin = ?1) DESC, count DESC, last_used DESC LIMIT ?3;", -1, &stmtEnglishUser, nil)
         }
     }
 
     private func finalizeStatements() {
-        let stmts = [stmtExactDB, stmtExactUser, stmtUpsertUser, stmtPrefixDB, stmtInitialsDB, stmtInitialsUser, stmtEnglishDB, stmtEnglishUser]
+        let stmts = [
+            stmtExactDB, stmtExactUser, stmtUpsertUser,
+            stmtLookupUserPair, stmtUpdateUserReject, stmtDeleteUserPair, stmtDeleteUserWordOnly,
+            stmtPrefixDB, stmtInitialsDB, stmtInitialsUser,
+            stmtEnglishDB, stmtEnglishUser
+        ]
         for s in stmts where s != nil { sqlite3_finalize(s) }
     }
 
@@ -184,6 +217,7 @@ public final class LexiconStore: @unchecked Sendable {
                 initials TEXT NOT NULL,
                 count INTEGER NOT NULL DEFAULT 1,
                 last_used REAL NOT NULL,
+                reject_count INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (word, pinyin)
             );
             CREATE INDEX IF NOT EXISTS idx_user_pinyin ON user_words(pinyin, count DESC);
@@ -191,10 +225,30 @@ public final class LexiconStore: @unchecked Sendable {
             CREATE INDEX IF NOT EXISTS idx_user_evict ON user_words(count ASC, last_used ASC);
             """
             sqlite3_exec(userDB, createSQL, nil, nil, nil)
+            migrateUserDBSchemaLocked()
             prepareUserStatements()
 
             // Compact any leftover WAL and enforce limits cleanly on startup
             pruneUserDBIfNeededLocked(forceCheckpoint: true)
+        }
+    }
+
+    /// Losslessly migrate existing `user_history.sqlite` databases created before `reject_count` existed.
+    private func migrateUserDBSchemaLocked() {
+        guard let userDB else { return }
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        var hasRejectCount = false
+        if sqlite3_prepare_v2(userDB, "PRAGMA table_info(user_words);", -1, &stmt, nil) == SQLITE_OK {
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let namePtr = sqlite3_column_text(stmt, 1), String(cString: namePtr) == "reject_count" {
+                    hasRejectCount = true
+                    break
+                }
+            }
+        }
+        if !hasRejectCount {
+            sqlite3_exec(userDB, "ALTER TABLE user_words ADD COLUMN reject_count INTEGER NOT NULL DEFAULT 0;", nil, nil, nil)
         }
     }
 
@@ -301,7 +355,7 @@ public final class LexiconStore: @unchecked Sendable {
     }
 
     /// Record a committed Chinese or English word locally so personal vocabulary rises naturally over time.
-    public func recordUsage(word: String, pinyin: String) {
+    public func recordUsage(word: String, pinyin: String, timestamp: TimeInterval? = nil) {
         guard !word.isEmpty, !pinyin.isEmpty else { return }
         let isASCII = word.allSatisfy(\.isASCII)
         let normKey: String
@@ -315,7 +369,7 @@ public final class LexiconStore: @unchecked Sendable {
             normKey = pinyin
             initials = syllables.compactMap(\.first).map(String.init).joined()
         }
-        let now = Date().timeIntervalSince1970
+        let now = timestamp ?? Date().timeIntervalSince1970
 
         lock.lock()
         defer { lock.unlock() }
@@ -344,85 +398,351 @@ public final class LexiconStore: @unchecked Sendable {
         clearCachesLocked()
     }
 
+    /// Record negative feedback when the user deletes a recently committed word.
+    /// Increments `reject_count` on matching `user_words` rows and automatically removes
+    /// entries whose effective score drops to `<= 0`, preventing typos from sticking around.
+    public func recordRejection(word: String, pinyin: String = "", now: TimeInterval? = nil) {
+        guard !word.isEmpty else { return }
+        let isASCII = word.allSatisfy(\.isASCII)
+        let normKey: String
+        if !pinyin.isEmpty {
+            normKey = isASCII ? word.lowercased() : pinyin
+        } else {
+            normKey = isASCII ? word.lowercased() : ""
+        }
+        let currentNow = now ?? Date().timeIntervalSince1970
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard let userDB else { return }
+
+        var matchedRows: [(pinyin: String, count: Double, lastUsed: Double, rejectCount: Double)] = []
+        if !normKey.isEmpty, let stmt = stmtLookupUserPair {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            sqlite3_bind_text(stmt, 1, word, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, normKey, -1, SQLITE_TRANSIENT)
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                matchedRows.append((
+                    pinyin: normKey,
+                    count: Double(sqlite3_column_int64(stmt, 0)),
+                    lastUsed: sqlite3_column_double(stmt, 1),
+                    rejectCount: Double(sqlite3_column_int64(stmt, 2))
+                ))
+            }
+        }
+
+        // Fallback: if exact `(word, pinyin)` didn't exist (e.g. polyphone or alternate reading), check by `word`
+        if matchedRows.isEmpty {
+            var qStmt: OpaquePointer?
+            if sqlite3_prepare_v2(userDB, "SELECT pinyin, count, last_used, reject_count FROM user_words WHERE word = ?1;", -1, &qStmt, nil) == SQLITE_OK {
+                sqlite3_bind_text(qStmt, 1, word, -1, SQLITE_TRANSIENT)
+                while sqlite3_step(qStmt) == SQLITE_ROW {
+                    if let pPtr = sqlite3_column_text(qStmt, 0) {
+                        matchedRows.append((
+                            pinyin: String(cString: pPtr),
+                            count: Double(sqlite3_column_int64(qStmt, 1)),
+                            lastUsed: sqlite3_column_double(qStmt, 2),
+                            rejectCount: Double(sqlite3_column_int64(qStmt, 3))
+                        ))
+                    }
+                }
+            }
+            sqlite3_finalize(qStmt)
+        }
+
+        guard !matchedRows.isEmpty else { return }
+
+        for row in matchedRows {
+            let newReject = row.rejectCount + 1.0
+            let eff = Self.effectiveUserCount(
+                count: row.count,
+                lastUsed: row.lastUsed,
+                rejectCount: newReject,
+                now: currentNow
+            )
+            if eff <= 0.0 {
+                if let delStmt = stmtDeleteUserPair {
+                    sqlite3_reset(delStmt)
+                    sqlite3_clear_bindings(delStmt)
+                    sqlite3_bind_text(delStmt, 1, word, -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_text(delStmt, 2, row.pinyin, -1, SQLITE_TRANSIENT)
+                    sqlite3_step(delStmt)
+                }
+            } else if let updStmt = stmtUpdateUserReject {
+                sqlite3_reset(updStmt)
+                sqlite3_clear_bindings(updStmt)
+                sqlite3_bind_text(updStmt, 1, word, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(updStmt, 2, row.pinyin, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int64(updStmt, 3, Int64(newReject))
+                sqlite3_step(updStmt)
+            }
+        }
+        clearCachesLocked()
+    }
+
+    /// Permanently delete a personal word from `user_words` (triggered by right-click delete or Preferences).
+    @discardableResult
+    public func deleteUserWord(word: String, pinyin: String? = nil) -> Bool {
+        guard !word.isEmpty else { return false }
+        let isASCII = word.allSatisfy(\.isASCII)
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard let userDB else { return false }
+
+        var deletedChanges: Int32 = 0
+        if let pinyin, !pinyin.isEmpty, let stmt = stmtDeleteUserPair {
+            let normKey = isASCII ? word.lowercased() : pinyin
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            sqlite3_bind_text(stmt, 1, word, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, normKey, -1, SQLITE_TRANSIENT)
+            sqlite3_step(stmt)
+            deletedChanges = sqlite3_changes(userDB)
+        }
+
+        // Fallback to deleting by `word` (case-insensitive for ASCII) when pinyin didn't match exact stored key
+        if deletedChanges == 0 {
+            if isASCII {
+                var delEn: OpaquePointer?
+                if sqlite3_prepare_v2(userDB, "DELETE FROM user_words WHERE initials = '__en__' AND pinyin = ?1;", -1, &delEn, nil) == SQLITE_OK {
+                    sqlite3_bind_text(delEn, 1, word.lowercased(), -1, SQLITE_TRANSIENT)
+                    sqlite3_step(delEn)
+                    deletedChanges = sqlite3_changes(userDB)
+                }
+                sqlite3_finalize(delEn)
+            } else if let stmt = stmtDeleteUserWordOnly {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_text(stmt, 1, word, -1, SQLITE_TRANSIENT)
+                sqlite3_step(stmt)
+                deletedChanges = sqlite3_changes(userDB)
+            }
+        }
+
+        if deletedChanges > 0 {
+            clearCachesLocked()
+            return true
+        }
+        return false
+    }
+
+    /// List entries from `user_words` for the Preferences personal dictionary manager.
+    public func listUserWords(search: String = "", limit: Int = 200) -> [UserWordRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let userDB else { return [] }
+
+        let trimmed = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sql: String
+        if trimmed.isEmpty {
+            sql = "SELECT word, pinyin, initials, count, reject_count, last_used FROM user_words ORDER BY count DESC, last_used DESC LIMIT ?1;"
+        } else {
+            sql = "SELECT word, pinyin, initials, count, reject_count, last_used FROM user_words WHERE word LIKE ?1 OR pinyin LIKE ?1 ORDER BY count DESC, last_used DESC LIMIT ?2;"
+        }
+
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(userDB, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+
+        if trimmed.isEmpty {
+            sqlite3_bind_int(stmt, 1, Int32(limit))
+        } else {
+            let pat = "%\(trimmed)%"
+            sqlite3_bind_text(stmt, 1, pat, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int(stmt, 2, Int32(limit))
+        }
+
+        var rows: [UserWordRecord] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let wPtr = sqlite3_column_text(stmt, 0),
+                  let pPtr = sqlite3_column_text(stmt, 1),
+                  let iPtr = sqlite3_column_text(stmt, 2) else { continue }
+            let word = String(cString: wPtr)
+            let pinyin = String(cString: pPtr)
+            let initials = String(cString: iPtr)
+            let count = Int(sqlite3_column_int64(stmt, 3))
+            let rejectCount = Int(sqlite3_column_int64(stmt, 4))
+            let lastUsed = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 5))
+            rows.append(UserWordRecord(
+                word: word,
+                pinyin: pinyin,
+                count: count,
+                rejectCount: rejectCount,
+                lastUsed: lastUsed,
+                isEnglish: initials == "__en__"
+            ))
+        }
+        return rows
+    }
+
+    /// Delete one-off / low-frequency entries (`count <= maxCount`) from `user_words` in bulk.
+    @discardableResult
+    public func pruneLowFrequencyUserWords(maxCount: Int = 1) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let userDB else { return 0 }
+
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(userDB, "DELETE FROM user_words WHERE count <= ?1;", -1, &stmt, nil) == SQLITE_OK else {
+            return 0
+        }
+        sqlite3_bind_int(stmt, 1, Int32(maxCount))
+        sqlite3_step(stmt)
+        let deleted = Int(sqlite3_changes(userDB))
+        if deleted > 0 {
+            sqlite3_exec(userDB, "PRAGMA incremental_vacuum(256);", nil, nil, nil)
+            sqlite3_wal_checkpoint_v2(userDB, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil)
+            clearCachesLocked()
+        }
+        return deleted
+    }
+
     public struct LexiconEntry: Sendable {
         public let word: String
         public let pinyin: String
         public let freq: Double
         public let isUserWord: Bool
+        /// True when a word is NOT in the base dictionary and has `< 2` effective confirmed survivals
+        /// (probationary: kept available at lower priority so a 1-time typo never hijacks Position #1).
+        public let isNovelProbationary: Bool
+
+        public init(word: String, pinyin: String, freq: Double, isUserWord: Bool, isNovelProbationary: Bool = false) {
+            self.word = word
+            self.pinyin = pinyin
+            self.freq = freq
+            self.isUserWord = isUserWord
+            self.isNovelProbationary = isNovelProbationary
+        }
     }
 
     /// Lookup offline English words matching `prefix` (case-insensitive), merging personal history
-    /// + bundled `english_words` table in `lexicon.sqlite`.
-    public func lookupEnglish(prefix: String, limit: Int = 8) -> [LexiconEntry] {
+    /// (with recency decay, rejection penalty, and novel-word promotion gating) + bundled `english_words`.
+    /// Words in `unprioritizedWords` skip personal-history boosts and revert to default base-lexicon ranking.
+    public func lookupEnglish(
+        prefix: String,
+        limit: Int = 8,
+        unprioritizedWords: Set<String> = []
+    ) -> [LexiconEntry] {
         let low = prefix.lowercased()
         guard !low.isEmpty else { return [] }
         let upper = low + "\u{7f}"
         let cacheKey = "\(low)|\(limit)"
+        let bypassCache = !unprioritizedWords.isEmpty
+        let unprioritizedLower: Set<String> = bypassCache ? Set(unprioritizedWords.map { $0.lowercased() }) : []
 
         lock.lock()
         defer { lock.unlock() }
 
-        if let cached = englishCache[cacheKey] {
+        if !bypassCache, let cached = englishCache[cacheKey] {
             return cached
         }
 
-        var results: [LexiconEntry] = []
-        var seenLower = Set<String>()
+        let now = Date().timeIntervalSince1970
 
-        // 1. User-learned English words matching prefix
+        // 1. Collect user-learned English words with decayed, rejection-adjusted effective count
+        var userCounts: [String: (word: String, effCount: Double)] = [:]
         if let stmt = stmtEnglishUser {
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
             sqlite3_bind_text(stmt, 1, low, -1, SQLITE_TRANSIENT)
             sqlite3_bind_text(stmt, 2, upper, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_int(stmt, 3, Int32(limit))
+            sqlite3_bind_int(stmt, 3, Int32(max(limit * 2, 24)))
             while sqlite3_step(stmt) == SQLITE_ROW {
                 if let wPtr = sqlite3_column_text(stmt, 0),
                    let pPtr = sqlite3_column_text(stmt, 1) {
                     let w = String(cString: wPtr)
                     let p = String(cString: pPtr)
+                    if bypassCache && unprioritizedLower.contains(p) { continue }
                     let cnt = Double(sqlite3_column_int64(stmt, 2))
-                    if seenLower.insert(p).inserted {
-                        results.append(LexiconEntry(
-                            word: w,
-                            pinyin: p,
-                            freq: 600_000.0 + cnt * 80_000.0,
-                            isUserWord: true
-                        ))
+                    let lastUsed = sqlite3_column_double(stmt, 3)
+                    let rejectCnt = Double(sqlite3_column_int64(stmt, 4))
+                    let eff = Self.effectiveUserCount(count: cnt, lastUsed: lastUsed, rejectCount: rejectCnt, now: now)
+                    guard eff > 0.0 else { continue }
+                    if let prev = userCounts[p] {
+                        if eff > prev.effCount { userCounts[p] = (w, eff) }
+                    } else {
+                        userCounts[p] = (w, eff)
                     }
                 }
             }
         }
 
-        // 2. Main offline `english_words` table
+        var results: [LexiconEntry] = []
+        var seenLower = Set<String>()
+
+        // 2. Main offline `english_words` table blended with calibrated personal boost
         if let stmt = stmtEnglishDB {
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
             sqlite3_bind_text(stmt, 1, low, -1, SQLITE_TRANSIENT)
             sqlite3_bind_text(stmt, 2, upper, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_int(stmt, 3, Int32(limit * 2))
+            sqlite3_bind_int(stmt, 3, Int32(limit * 2 + userCounts.count))
             while sqlite3_step(stmt) == SQLITE_ROW {
                 if let wPtr = sqlite3_column_text(stmt, 0),
                    let lPtr = sqlite3_column_text(stmt, 1) {
                     let w = String(cString: wPtr)
                     let l = String(cString: lPtr)
-                    let f = Double(sqlite3_column_int64(stmt, 2))
+                    let baseFreq = Double(sqlite3_column_int64(stmt, 2))
                     if seenLower.insert(l).inserted {
-                        results.append(LexiconEntry(word: w, pinyin: l, freq: f, isUserWord: false))
-                        if results.count >= limit { break }
+                        if let u = userCounts[l] {
+                            let boosted = baseFreq + Self.calibratedUserBoost(count: u.effCount)
+                            results.append(LexiconEntry(
+                                word: u.word,
+                                pinyin: l,
+                                freq: boosted,
+                                isUserWord: u.effCount >= 3.0,
+                                isNovelProbationary: false
+                            ))
+                        } else {
+                            results.append(LexiconEntry(word: w, pinyin: l, freq: baseFreq, isUserWord: false))
+                        }
                     }
                 }
             }
         }
 
+        // 3. Novel user English words (identifiers/acronyms not in base `english_words`):
+        // require >= 2 confirmed survivals before promoting out of probationary tier!
+        for (l, u) in userCounts where seenLower.insert(l).inserted {
+            let probationary = u.effCount < 2.0
+            results.append(LexiconEntry(
+                word: u.word,
+                pinyin: l,
+                freq: Self.calibratedNovelUserFreq(effectiveCount: u.effCount),
+                isUserWord: u.effCount >= 3.0,
+                isNovelProbationary: probationary
+            ))
+        }
+
+        // Keep exact matches first, then higher frequency (with probationary entries demoted below normal matches)
+        results.sort { a, b in
+            let aExact = (a.pinyin == low) && !a.isNovelProbationary
+            let bExact = (b.pinyin == low) && !b.isNovelProbationary
+            if aExact != bExact { return aExact }
+            if a.isNovelProbationary != b.isNovelProbationary { return !a.isNovelProbationary }
+            return a.freq > b.freq
+        }
+
         let finalRes = Array(results.prefix(limit))
-        if englishCache.count >= maxCacheEntries { englishCache.removeAll(keepingCapacity: true) }
-        englishCache[cacheKey] = finalRes
+        if !bypassCache {
+            if englishCache.count >= maxCacheEntries { englishCache.removeAll(keepingCapacity: true) }
+            englishCache[cacheKey] = finalRes
+        }
         return finalRes
     }
 
     public func hasEnglishPrefix(_ prefix: String) -> Bool {
         !lookupEnglish(prefix: prefix, limit: 1).isEmpty
+    }
+
+    /// Returns true when `word` is an exact non-probationary entry in `english_words` or `user_words`.
+    public func hasExactEnglishWord(_ word: String) -> Bool {
+        let low = word.lowercased()
+        guard !low.isEmpty, let first = lookupEnglish(prefix: low, limit: 1).first else { return false }
+        return first.pinyin == low && !first.isNovelProbationary
     }
 
     /// Extract unique ASCII words / identifiers (e.g. `lldb-rpc-server`, `SmartPinyinIM`, `KVCache`)
@@ -469,266 +789,266 @@ public final class LexiconStore: @unchecked Sendable {
         return results
     }
 
-    /// Calibrated personal-history frequency boost so a single accidental commit (`count == 1`)
+    /// Compute time-decayed, rejection-penalized effective usage count for a `user_words` entry.
+    /// - 45-day half-life recency decay (floored at 0.25 so long-term favorite words stay remembered).
+    /// - Each deletion/rejection (`rejectCount`) deducts 2.0 effective uses.
+    public static func effectiveUserCount(
+        count: Double,
+        lastUsed: TimeInterval,
+        rejectCount: Double,
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) -> Double {
+        guard count > 0 else { return -rejectCount * 2.0 }
+        let ageDays = max(0.0, (now - lastUsed) / 86_400.0)
+        // Zero decay within the first 12 hours so fresh integer counts (2, 3) stay exact without FP rounding loss
+        let decay = (ageDays < 0.5) ? 1.0 : max(0.25, pow(0.5, ageDays / 45.0))
+        return count * decay - rejectCount * 2.0
+    }
+
+    /// Calibrated personal-history frequency boost so a single accidental commit (`effCount <= 1`)
     /// gives only a mild nudge instead of catapulting rare characters above everyday vocabulary
-    /// (like `就`, `家`, `几`, `机`), while genuinely repeated phrases (`count >= 3`) rise smoothly.
+    /// (like `就`, `家`, `几`, `机`), while genuinely repeated phrases (`effCount >= 3`) rise smoothly.
     private static func calibratedUserBoost(count: Double) -> Double {
-        if count <= 1.0 { return 12_000.0 }
-        if count <= 2.0 { return 30_000.0 }
+        if count <= 0.0 { return 0.0 }
+        if count <= 1.0 { return 12_000.0 * count }
+        if count <= 2.0 { return 12_000.0 + (count - 1.0) * 18_000.0 }
         return min(600_000.0, 30_000.0 + (count - 2.0) * 35_000.0)
     }
 
-    /// Exact syllable-sequence lookup (e.g. `["ni", "hao"]` -> `"ni'hao"`).
-    public func lookupExact(syllables: [String], limit: Int = 20) -> [LexiconEntry] {
-        guard !syllables.isEmpty else { return [] }
-        let key = syllables.map { PinyinTable.normalizeSyllable($0) }.joined(separator: "'")
-        let cacheKey = "\(key)|\(limit)"
-
-        lock.lock()
-        defer { lock.unlock() }
-
-        if let cached = exactCache[cacheKey] {
-            return cached
+    /// Frequency assigned to a novel user-coined word NOT present in `lexicon.sqlite`.
+    /// Requires `>= 2` effective confirmed survivals before promoting out of the probationary tier.
+    private static func calibratedNovelUserFreq(effectiveCount: Double) -> Double {
+        if effectiveCount <= 0.0 { return 0.0 }
+        if effectiveCount < 2.0 {
+            return max(500.0, 3_500.0 * effectiveCount)
         }
+        if effectiveCount < 3.0 {
+            return 85_000.0 + (effectiveCount - 2.0) * 65_000.0
+        }
+        return min(600_000.0, 150_000.0 + (effectiveCount - 3.0) * 45_000.0)
+    }
 
-        // 1. Collect user history counts for this exact pinyin key
+    private func collectUserCountsLocked(
+        stmt: OpaquePointer?,
+        key: String,
+        rowLimit: Int,
+        now: TimeInterval,
+        unprioritizedWords: Set<String>,
+        pinyinMatches: ((String) -> Bool)? = nil
+    ) -> [String: (pinyin: String, count: Double)] {
         var userCounts: [String: (pinyin: String, count: Double)] = [:]
-        if let stmt = stmtExactUser {
-            sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
-            sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_int(stmt, 2, Int32(max(limit * 2, 32)))
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                if let wPtr = sqlite3_column_text(stmt, 0),
-                   let pPtr = sqlite3_column_text(stmt, 1) {
-                    let w = String(cString: wPtr)
-                    let p = String(cString: pPtr)
-                    let cnt = Double(sqlite3_column_int64(stmt, 2))
-                    if let prev = userCounts[w] {
-                        if cnt > prev.count { userCounts[w] = (p, cnt) }
-                    } else {
-                        userCounts[w] = (p, cnt)
-                    }
-                }
+        guard let stmt else { return userCounts }
+        let hasUnprioritized = !unprioritizedWords.isEmpty
+        sqlite3_reset(stmt)
+        sqlite3_clear_bindings(stmt)
+        sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_int(stmt, 2, Int32(rowLimit))
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let wPtr = sqlite3_column_text(stmt, 0),
+                  let pPtr = sqlite3_column_text(stmt, 1) else { continue }
+            let w = String(cString: wPtr)
+            if hasUnprioritized && unprioritizedWords.contains(w) { continue }
+            let p = String(cString: pPtr)
+            let cnt = Double(sqlite3_column_int64(stmt, 2))
+            let lastUsed = sqlite3_column_double(stmt, 3)
+            let rejectCnt = Double(sqlite3_column_int64(stmt, 4))
+            let eff = Self.effectiveUserCount(count: cnt, lastUsed: lastUsed, rejectCount: rejectCnt, now: now)
+            guard eff > 0.0 else { continue }
+            if let pinyinMatches, !pinyinMatches(p) { continue }
+            if let prev = userCounts[w] {
+                if eff > prev.count { userCounts[w] = (p, eff) }
+            } else {
+                userCounts[w] = (p, eff)
+            }
+        }
+        return userCounts
+    }
+
+    private func queryAndBlendLocked(
+        stmt: OpaquePointer?,
+        bind: (OpaquePointer) -> Void,
+        matchesPinyin: (String) -> Bool,
+        userCounts: [String: (pinyin: String, count: Double)],
+        limit: Int,
+        earlyStopAtLimitPlusUser: Bool
+    ) -> [LexiconEntry] {
+        var results: [LexiconEntry] = []
+        var seen = Set<String>()
+
+        func appendBlended(word: String, pinyin: String, baseFreq: Double) {
+            if let u = userCounts[word] {
+                let boosted = baseFreq + Self.calibratedUserBoost(count: u.count)
+                results.append(LexiconEntry(word: word, pinyin: pinyin, freq: boosted, isUserWord: u.count >= 3.0))
+            } else {
+                results.append(LexiconEntry(word: word, pinyin: pinyin, freq: baseFreq, isUserWord: false))
             }
         }
 
-        // 2. Main offline SQLite lexicon blended with calibrated user boost
-        var results: [LexiconEntry] = []
-        var seen = Set<String>()
-        if let stmt = stmtExactDB {
+        if let stmt {
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
-            sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_int(stmt, 2, Int32(max(limit + userCounts.count, limit)))
+            bind(stmt)
             while sqlite3_step(stmt) == SQLITE_ROW {
-                if let wPtr = sqlite3_column_text(stmt, 0),
-                   let pPtr = sqlite3_column_text(stmt, 1) {
-                    let w = String(cString: wPtr)
-                    let p = String(cString: pPtr)
-                    let baseFreq = Double(sqlite3_column_int64(stmt, 2))
-                    if seen.insert(w).inserted {
-                        if let u = userCounts[w] {
-                            let boosted = baseFreq + Self.calibratedUserBoost(count: u.count)
-                            results.append(LexiconEntry(word: w, pinyin: p, freq: boosted, isUserWord: u.count >= 3.0))
-                        } else {
-                            results.append(LexiconEntry(word: w, pinyin: p, freq: baseFreq, isUserWord: false))
-                        }
-                    }
+                guard let wPtr = sqlite3_column_text(stmt, 0),
+                      let pPtr = sqlite3_column_text(stmt, 1) else { continue }
+                let w = String(cString: wPtr)
+                let p = String(cString: pPtr)
+                let baseFreq = Double(sqlite3_column_int64(stmt, 2))
+                if matchesPinyin(p), seen.insert(w).inserted {
+                    appendBlended(word: w, pinyin: p, baseFreq: baseFreq)
+                    if earlyStopAtLimitPlusUser && results.count >= limit + userCounts.count { break }
                 }
             }
         } else if db == nil {
-            for item in Self.fallbackVocab where item.pinyin == key {
+            for item in Self.fallbackVocab where matchesPinyin(item.pinyin) {
                 if seen.insert(item.word).inserted {
-                    let baseFreq = Double(item.freq)
-                    if let u = userCounts[item.word] {
-                        let boosted = baseFreq + Self.calibratedUserBoost(count: u.count)
-                        results.append(LexiconEntry(word: item.word, pinyin: item.pinyin, freq: boosted, isUserWord: u.count >= 3.0))
-                    } else {
-                        results.append(LexiconEntry(word: item.word, pinyin: item.pinyin, freq: baseFreq, isUserWord: false))
-                    }
+                    appendBlended(word: item.word, pinyin: item.pinyin, baseFreq: Double(item.freq))
                 }
             }
         }
 
-        // 3. Append any personal words not present in the base corpus
+        // Append any personal words not present in the base corpus (probationary until >= 2 confirmed survivals!)
         for (w, u) in userCounts where seen.insert(w).inserted {
             results.append(LexiconEntry(
                 word: w,
                 pinyin: u.pinyin,
-                freq: Self.calibratedUserBoost(count: u.count),
-                isUserWord: u.count >= 3.0
+                freq: Self.calibratedNovelUserFreq(effectiveCount: u.count),
+                isUserWord: u.count >= 3.0,
+                isNovelProbationary: u.count < 2.0
             ))
         }
 
-        results.sort { $0.freq > $1.freq }
-        let finalRes = Array(results.prefix(limit))
-        if exactCache.count >= maxCacheEntries { exactCache.removeAll(keepingCapacity: true) }
-        exactCache[cacheKey] = finalRes
+        results.sort { a, b in
+            if a.isNovelProbationary != b.isNovelProbationary { return !a.isNovelProbationary }
+            return a.freq > b.freq
+        }
+        return Array(results.prefix(limit))
+    }
+
+    /// Exact syllable-sequence lookup (e.g. `["ni", "hao"]` -> `"ni'hao"`).
+    /// Words in `unprioritizedWords` skip personal-history boosts and revert to default base-lexicon ranking.
+    public func lookupExact(
+        syllables: [String],
+        limit: Int = 20,
+        unprioritizedWords: Set<String> = []
+    ) -> [LexiconEntry] {
+        guard !syllables.isEmpty else { return [] }
+        let key = syllables.map { PinyinTable.normalizeSyllable($0) }.joined(separator: "'")
+        let cacheKey = "\(key)|\(limit)"
+        let bypassCache = !unprioritizedWords.isEmpty
+
+        lock.lock()
+        defer { lock.unlock() }
+
+        if !bypassCache, let cached = exactCache[cacheKey] {
+            return cached
+        }
+
+        let userCounts = collectUserCountsLocked(
+            stmt: stmtExactUser,
+            key: key,
+            rowLimit: max(limit * 2, 32),
+            now: Date().timeIntervalSince1970,
+            unprioritizedWords: unprioritizedWords
+        )
+
+        let finalRes = queryAndBlendLocked(
+            stmt: stmtExactDB,
+            bind: { stmt in
+                sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int(stmt, 2, Int32(max(limit + userCounts.count, limit)))
+            },
+            matchesPinyin: { $0 == key },
+            userCounts: userCounts,
+            limit: limit,
+            earlyStopAtLimitPlusUser: false
+        )
+        if !bypassCache {
+            if exactCache.count >= maxCacheEntries { exactCache.removeAll(keepingCapacity: true) }
+            exactCache[cacheKey] = finalRes
+        }
         return finalRes
     }
 
     /// Lookup where one or more spans may be partial prefixes / abbreviated initials (简拼 or mid-syllable typing).
-    public func lookupFlexible(spans: [PinyinSpan], limit: Int = 20) -> [LexiconEntry] {
+    public func lookupFlexible(
+        spans: [PinyinSpan],
+        limit: Int = 20,
+        unprioritizedWords: Set<String> = []
+    ) -> [LexiconEntry] {
         guard !spans.isEmpty else { return [] }
         if spans.allSatisfy(\.isComplete) {
-            return lookupExact(syllables: spans.map(\.syllable), limit: limit)
+            return lookupExact(syllables: spans.map(\.syllable), limit: limit, unprioritizedWords: unprioritizedWords)
         }
 
         let initials = spans.compactMap { $0.syllable.first }.map(String.init).joined()
         let charLen = spans.count
         let cacheKey = spans.map { "\($0.syllable):\($0.isComplete ? 1 : 0)" }.joined(separator: "'") + "|\(limit)"
+        let bypassCache = !unprioritizedWords.isEmpty
 
         lock.lock()
         defer { lock.unlock() }
 
-        if let cached = flexCache[cacheKey] {
+        if !bypassCache, let cached = flexCache[cacheKey] {
             return cached
         }
 
-        // Collect matching user words up front so both prefix-range and initials-index paths blend cleanly
-        var userCounts: [String: (pinyin: String, count: Double)] = [:]
-        if let stmt = stmtInitialsUser {
-            sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
-            sqlite3_bind_text(stmt, 1, initials, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_int(stmt, 2, Int32(max(limit * 2, 48)))
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                if let wPtr = sqlite3_column_text(stmt, 0),
-                   let pPtr = sqlite3_column_text(stmt, 1) {
-                    let w = String(cString: wPtr)
-                    let p = String(cString: pPtr)
-                    let cnt = Double(sqlite3_column_int64(stmt, 2))
-                    if matchesSpans(pinyin: p, spans: spans) {
-                        if let prev = userCounts[w] {
-                            if cnt > prev.count { userCounts[w] = (p, cnt) }
-                        } else {
-                            userCounts[w] = (p, cnt)
-                        }
-                    }
-                }
+        let spanMatch: (String) -> Bool = { self.matchesSpans(pinyin: $0, spans: spans) }
+        let userCounts = collectUserCountsLocked(
+            stmt: stmtInitialsUser,
+            key: initials,
+            rowLimit: max(limit * 2, 48),
+            now: Date().timeIntervalSince1970,
+            unprioritizedWords: unprioritizedWords,
+            pinyinMatches: spanMatch
+        )
+
+        func cacheAndReturn(_ res: [LexiconEntry]) -> [LexiconEntry] {
+            if !bypassCache {
+                if flexCache.count >= maxCacheEntries { flexCache.removeAll(keepingCapacity: true) }
+                flexCache[cacheKey] = res
             }
+            return res
         }
 
         // CRITICAL PERF: For 1-char incomplete prefix (e.g. "s", "sh", "zh", "w"), NEVER use a pinyin range
         // query (`pinyin >= 's' AND pinyin < 's\x7f' ORDER BY freq DESC`), which forces a 12ms SQLite temp B-tree sort!
         // Instead use the exact covering index `idx_initials_len_freq (initials, char_len, freq DESC)` (< 0.1ms)!
-        let usePrefixRange = (charLen >= 2) && spans.dropLast().allSatisfy(\.isComplete)
-        if usePrefixRange {
+        if charLen >= 2 && spans.dropLast().allSatisfy(\.isComplete) {
             let prefixStr = spans.map(\.syllable).joined(separator: "'")
             let upperStr = prefixStr + "\u{7f}"
-
-            var results: [LexiconEntry] = []
-            var seen = Set<String>()
-            if let stmt = stmtPrefixDB {
-                sqlite3_reset(stmt)
-                sqlite3_clear_bindings(stmt)
-                sqlite3_bind_text(stmt, 1, prefixStr, -1, SQLITE_TRANSIENT)
-                sqlite3_bind_text(stmt, 2, upperStr, -1, SQLITE_TRANSIENT)
-                sqlite3_bind_int(stmt, 3, Int32(charLen))
-                sqlite3_bind_int(stmt, 4, Int32(limit * 3))
-                while sqlite3_step(stmt) == SQLITE_ROW {
-                    if let wPtr = sqlite3_column_text(stmt, 0),
-                       let pPtr = sqlite3_column_text(stmt, 1) {
-                        let w = String(cString: wPtr)
-                        let p = String(cString: pPtr)
-                        let baseFreq = Double(sqlite3_column_int64(stmt, 2))
-                        if matchesSpans(pinyin: p, spans: spans), seen.insert(w).inserted {
-                            if let u = userCounts[w] {
-                                let boosted = baseFreq + Self.calibratedUserBoost(count: u.count)
-                                results.append(LexiconEntry(word: w, pinyin: p, freq: boosted, isUserWord: u.count >= 3.0))
-                            } else {
-                                results.append(LexiconEntry(word: w, pinyin: p, freq: baseFreq, isUserWord: false))
-                            }
-                            if results.count >= limit + userCounts.count { break }
-                        }
-                    }
-                }
-            } else if db == nil {
-                for item in Self.fallbackVocab where matchesSpans(pinyin: item.pinyin, spans: spans) {
-                    if seen.insert(item.word).inserted {
-                        let baseFreq = Double(item.freq)
-                        if let u = userCounts[item.word] {
-                            let boosted = baseFreq + Self.calibratedUserBoost(count: u.count)
-                            results.append(LexiconEntry(word: item.word, pinyin: item.pinyin, freq: boosted, isUserWord: u.count >= 3.0))
-                        } else {
-                            results.append(LexiconEntry(word: item.word, pinyin: item.pinyin, freq: baseFreq, isUserWord: false))
-                        }
-                    }
-                }
-            }
-            for (w, u) in userCounts where seen.insert(w).inserted {
-                results.append(LexiconEntry(
-                    word: w,
-                    pinyin: u.pinyin,
-                    freq: Self.calibratedUserBoost(count: u.count),
-                    isUserWord: u.count >= 3.0
-                ))
-            }
-            if !results.isEmpty {
-                results.sort { $0.freq > $1.freq }
-                let finalRes = Array(results.prefix(limit))
-                if flexCache.count >= maxCacheEntries { flexCache.removeAll(keepingCapacity: true) }
-                flexCache[cacheKey] = finalRes
-                return finalRes
+            let prefixRes = queryAndBlendLocked(
+                stmt: stmtPrefixDB,
+                bind: { stmt in
+                    sqlite3_bind_text(stmt, 1, prefixStr, -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_text(stmt, 2, upperStr, -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_int(stmt, 3, Int32(charLen))
+                    sqlite3_bind_int(stmt, 4, Int32(limit * 3))
+                },
+                matchesPinyin: spanMatch,
+                userCounts: userCounts,
+                limit: limit,
+                earlyStopAtLimitPlusUser: true
+            )
+            if !prefixRes.isEmpty {
+                return cacheAndReturn(prefixRes)
             }
         }
 
         // Fast indexed lookup via `idx_initials_len_freq (initials, char_len, freq DESC)` — ZERO temp B-tree sort!
-        var results: [LexiconEntry] = []
-        var seen = Set<String>()
-
-        if let stmt = stmtInitialsDB {
-            sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
-            sqlite3_bind_text(stmt, 1, initials, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_int(stmt, 2, Int32(charLen))
-            sqlite3_bind_int(stmt, 3, Int32(limit * 8))
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                if let wPtr = sqlite3_column_text(stmt, 0),
-                   let pPtr = sqlite3_column_text(stmt, 1) {
-                    let w = String(cString: wPtr)
-                    let p = String(cString: pPtr)
-                    let baseFreq = Double(sqlite3_column_int64(stmt, 2))
-                    if matchesSpans(pinyin: p, spans: spans), seen.insert(w).inserted {
-                        if let u = userCounts[w] {
-                            let boosted = baseFreq + Self.calibratedUserBoost(count: u.count)
-                            results.append(LexiconEntry(word: w, pinyin: p, freq: boosted, isUserWord: u.count >= 3.0))
-                        } else {
-                            results.append(LexiconEntry(word: w, pinyin: p, freq: baseFreq, isUserWord: false))
-                        }
-                        if results.count >= limit + userCounts.count { break }
-                    }
-                }
-            }
-        } else if db == nil {
-            for item in Self.fallbackVocab where matchesSpans(pinyin: item.pinyin, spans: spans) {
-                if seen.insert(item.word).inserted {
-                    let baseFreq = Double(item.freq)
-                    if let u = userCounts[item.word] {
-                        let boosted = baseFreq + Self.calibratedUserBoost(count: u.count)
-                        results.append(LexiconEntry(word: item.word, pinyin: item.pinyin, freq: boosted, isUserWord: u.count >= 3.0))
-                    } else {
-                        results.append(LexiconEntry(word: item.word, pinyin: item.pinyin, freq: baseFreq, isUserWord: false))
-                    }
-                }
-            }
-        }
-
-        for (w, u) in userCounts where seen.insert(w).inserted {
-            results.append(LexiconEntry(
-                word: w,
-                pinyin: u.pinyin,
-                freq: Self.calibratedUserBoost(count: u.count),
-                isUserWord: u.count >= 3.0
-            ))
-        }
-
-        results.sort { $0.freq > $1.freq }
-        let finalRes = Array(results.prefix(limit))
-        if flexCache.count >= maxCacheEntries { flexCache.removeAll(keepingCapacity: true) }
-        flexCache[cacheKey] = finalRes
-        return finalRes
+        let initialsRes = queryAndBlendLocked(
+            stmt: stmtInitialsDB,
+            bind: { stmt in
+                sqlite3_bind_text(stmt, 1, initials, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int(stmt, 2, Int32(charLen))
+                sqlite3_bind_int(stmt, 3, Int32(limit * 8))
+            },
+            matchesPinyin: spanMatch,
+            userCounts: userCounts,
+            limit: limit,
+            earlyStopAtLimitPlusUser: true
+        )
+        return cacheAndReturn(initialsRes)
     }
 
     /// Check whether an apostrophe-delimited pinyin string matches every span in `spans`.
@@ -747,10 +1067,13 @@ public final class LexiconStore: @unchecked Sendable {
 
     /// Fast Viterbi sentence composition + Sogou-ordered candidate list (full sentence -> exact full matches ->
     /// shorter prefix words -> complete single chars) across one or more segmentations.
+    /// - Parameter pageSize: Candidate bar page size; used to keep top-frequency chars inside the first 3 pages.
     public func generateCandidates(
         segmentations: [PinyinSegmentation],
         rawInputLength: Int,
-        maxCandidates: Int = 220
+        maxCandidates: Int = 220,
+        pageSize: Int = 5,
+        unprioritizedWords: Set<String> = []
     ) -> [Candidate] {
         guard !segmentations.isEmpty else { return [] }
 
@@ -765,49 +1088,154 @@ public final class LexiconStore: @unchecked Sendable {
 
         let primary = segmentations[0]
         let isSingleSpan = (primary.spans.count == 1)
+        let primaryComplete = primary.spans.first?.isComplete == true
+        // Homophone-heavy syllables (`yi` 275+, future full-CJK ~400+) must not be truncated mid-list.
+        let singleSylFetchLimit = 800
+        let firstThreePages = max(pageSize, min(27, pageSize * 3))
 
         // 1. Exact/flexible matches for the full input across top segmentations (handles xi'an vs xian, fang'an vs fan'gan!)
-        // For single-syllable inputs (e.g. `yi`, `shi`, `ji`), enumerate up to 240 homophones so NO common character is cut off!
+        // When the primary segmentation is already 100% complete (`de`, `ke'fu`, `fan'gan`), skip incomplete
+        // secondary splits (`d'e`, `k'e'fu`) so abbreviated initials never pollute exact-syllable candidates.
         var fullMatches: [Candidate] = []
+        var probationaryMatches: [Candidate] = []
         for (segIdx, seg) in segmentations.prefix(3).enumerated() {
+            if isSingleSpan && primaryComplete && seg.spans.count != 1 {
+                continue
+            }
+            if segIdx > 0 && primary.isAllComplete && !seg.isAllComplete {
+                continue
+            }
             let fetchLimit: Int
             if isSingleSpan && segIdx == 0 {
-                fetchLimit = 240
+                fetchLimit = singleSylFetchLimit
             } else if segIdx == 0 {
-                fetchLimit = 50
+                fetchLimit = 80
             } else {
                 fetchLimit = 24
             }
-            let entries = lookupFlexible(spans: seg.spans, limit: fetchLimit)
+            let entries = lookupFlexible(spans: seg.spans, limit: fetchLimit, unprioritizedWords: unprioritizedWords)
             let segPenalty = Double(segIdx) * 0.35
             for e in entries {
-                let score = log10(max(1.0, e.freq)) + 6.0 - segPenalty + (e.isUserWord ? 0.25 : 0.0)
-                fullMatches.append(Candidate(
-                    text: e.word,
-                    pinyin: e.pinyin,
-                    consumedInputLength: rawInputLength,
-                    consumedSyllables: seg.spans.count,
-                    score: score,
-                    source: e.isUserWord ? .userHistory : .lexicon,
-                    annotation: e.isUserWord ? "常用" : nil
-                ))
+                if e.isNovelProbationary {
+                    let score = log10(max(1.0, e.freq)) + 4.0 - segPenalty
+                    probationaryMatches.append(Candidate(
+                        text: e.word,
+                        pinyin: e.pinyin,
+                        consumedInputLength: rawInputLength,
+                        consumedSyllables: seg.spans.count,
+                        score: score,
+                        source: .lexicon,
+                        annotation: nil
+                    ))
+                } else {
+                    let score = log10(max(1.0, e.freq)) + 6.0 - segPenalty + (e.isUserWord ? 0.25 : 0.0)
+                    fullMatches.append(Candidate(
+                        text: e.word,
+                        pinyin: e.pinyin,
+                        consumedInputLength: rawInputLength,
+                        consumedSyllables: seg.spans.count,
+                        score: score,
+                        source: e.isUserWord ? .userHistory : .lexicon,
+                        annotation: e.isUserWord ? "常用" : nil
+                    ))
+                }
             }
         }
         fullMatches.sort { $0.score > $1.score }
+        probationaryMatches.sort { $0.score > $1.score }
 
-        // 2. Viterbi full-sentence builder when input has >= 2 syllables
+        // 2. Collect Viterbi sentences + first-syllable single chars first (used for page-1 pin below).
+        var sentences: [Candidate] = []
         if primary.spans.count >= 2 && primary.spans.count <= 16 {
-            let sentences = buildViterbiSentences(spans: primary.spans, rawInputLength: rawInputLength, topK: 3)
-            if fullMatches.isEmpty {
-                for s in sentences { appendUnique(s) }
-            } else {
-                for m in fullMatches.prefix(8) { appendUnique(m) }
-                for s in sentences { appendUnique(s) }
-                for m in fullMatches.dropFirst(8) { appendUnique(m) }
-            }
-        } else {
-            for m in fullMatches { appendUnique(m) }
+            sentences = buildViterbiSentences(
+                spans: primary.spans,
+                rawInputLength: rawInputLength,
+                topK: 3,
+                unprioritizedWords: unprioritizedWords
+            )
         }
+
+        var firstCharCandidates: [Candidate] = []
+        if !isSingleSpan || segmentations.count > 1 {
+            for (segIdx, seg) in segmentations.prefix(2).enumerated() {
+                if let firstSpan = seg.spans.first {
+                    // Never degrade a complete primary syllable (`ke:true` in `ke'fu`) into an incomplete
+                    // 1-letter initial (`k:false` from `k'e'fu`), which would pull unrelated `看(kan)` / `框(kuang)`!
+                    if segIdx > 0 {
+                        if primaryComplete && !firstSpan.isComplete { continue }
+                        if primary.isAllComplete && !seg.isAllComplete { continue }
+                    }
+                    // Pull the full first-syllable homophone list so rare chars remain reachable via paging.
+                    let charLimit = (segIdx == 0) ? singleSylFetchLimit : 40
+                    let entries = lookupFlexible(spans: [firstSpan], limit: charLimit, unprioritizedWords: unprioritizedWords)
+                    let segPenalty = Double(segIdx) * 0.35
+                    for e in entries where !e.isNovelProbationary {
+                        // Keep first-char scores competitive with short phrases so they stay usable after
+                        // long-sentence demotion, while remaining below dominant full-match scores (~12+).
+                        let score = log10(max(1.0, e.freq)) + 5.0 - segPenalty + (e.isUserWord ? 0.25 : 0.0)
+                        firstCharCandidates.append(Candidate(
+                            text: e.word,
+                            pinyin: e.pinyin,
+                            consumedInputLength: firstSpan.end,
+                            consumedSyllables: 1,
+                            score: score,
+                            source: e.isUserWord ? .userHistory : .lexicon,
+                            annotation: e.isUserWord ? "常用" : nil
+                        ))
+                    }
+                }
+            }
+            firstCharCandidates.sort { $0.score > $1.score }
+        }
+
+        // Sogou-style layout for multi-syllable input:
+        //   exact full-length phrases (incl. novel exact hits) → Viterbi 整句 → first-syllable chars
+        //   → remaining phrases/prefixes → other probationary fragments
+        // Exact whole-input matches (现实生活) must beat high-freq concatenations (显示+生活).
+        let fullSylCount = primary.spans.count
+        let exactFullMatches = fullMatches.filter {
+            $0.consumedSyllables == fullSylCount && $0.consumedInputLength == rawInputLength
+        }
+        // Novel user phrases that exactly cover the typed syllables — promote out of the buried
+        // probationary tail (count==1 used to hide 现实生活 behind 显示生活 + 15 first-chars).
+        let exactFullProbationary = probationaryMatches.filter {
+            $0.consumedSyllables == fullSylCount && $0.consumedInputLength == rawInputLength
+        }
+        let otherProbationary = probationaryMatches.filter {
+            !($0.consumedSyllables == fullSylCount && $0.consumedInputLength == rawInputLength)
+        }
+
+        if primary.spans.count >= 2 {
+            // Score bonus already in fullMatches; also surface exact novel phrases with a competitive score.
+            var exactLeaders = exactFullMatches
+            for p in exactFullProbationary {
+                // Promote to sit with normal exact matches (keep text/pinyin/consumption).
+                exactLeaders.append(Candidate(
+                    text: p.text,
+                    pinyin: p.pinyin,
+                    consumedInputLength: p.consumedInputLength,
+                    consumedSyllables: p.consumedSyllables,
+                    score: max(p.score, 9.0) + Double(fullSylCount) * 0.35,
+                    source: .userHistory,
+                    annotation: "常用"
+                ))
+            }
+            exactLeaders.sort { $0.score > $1.score }
+
+            for m in exactLeaders { appendUnique(m) }
+            for s in sentences { appendUnique(s) }
+            // First-syllable chars for stepwise selection (after whole-input phrases).
+            for c in firstCharCandidates.prefix(firstThreePages) { appendUnique(c) }
+            for m in fullMatches where m.consumedSyllables != fullSylCount { appendUnique(m) }
+            for m in fullMatches { appendUnique(m) }
+        } else {
+            // Single syllable: emit highest-frequency chars first (already score-sorted), no multi-char noise.
+            for m in fullMatches { appendUnique(m) }
+            for s in sentences { appendUnique(s) }
+        }
+
+        // Other probationary fragments stay after normal matches (avoid accidental 1-count noise on page 1).
+        for p in otherProbationary { appendUnique(p) }
 
         // 3. Prefix words (length n-1 down to 2) from primary segmentation so user can select partial phrases cleanly!
         let spans = primary.spans
@@ -816,8 +1244,8 @@ public final class LexiconStore: @unchecked Sendable {
             for prefixLen in stride(from: maxPrefixLen, through: 2, by: -1) {
                 let subSpans = Array(spans[0..<prefixLen])
                 let consumedLen = subSpans.last?.end ?? 0
-                let entries = lookupFlexible(spans: subSpans, limit: 16)
-                for e in entries {
+                let entries = lookupFlexible(spans: subSpans, limit: 16, unprioritizedWords: unprioritizedWords)
+                for e in entries where !e.isNovelProbationary {
                     let score = log10(max(1.0, e.freq)) + Double(prefixLen) * 0.4
                     appendUnique(Candidate(
                         text: e.word,
@@ -831,35 +1259,31 @@ public final class LexiconStore: @unchecked Sendable {
             }
         }
 
-        // 4. Single-character candidates for the FIRST span across top 2 segmentations (always guarantees full char fallback)
-        if !isSingleSpan || segmentations.count > 1 {
-            for (segIdx, seg) in segmentations.prefix(2).enumerated() {
-                if let firstSpan = seg.spans.first {
-                    let charLimit = (segIdx == 0) ? 90 : 30
-                    let entries = lookupFlexible(spans: [firstSpan], limit: charLimit)
-                    for e in entries {
-                        let score = log10(max(1.0, e.freq))
-                        appendUnique(Candidate(
-                            text: e.word,
-                            pinyin: e.pinyin,
-                            consumedInputLength: firstSpan.end,
-                            consumedSyllables: 1,
-                            score: score,
-                            source: e.isUserWord ? .userHistory : .lexicon
-                        ))
-                    }
-                }
+        // 4. Remaining first-syllable characters (already pinned into the first 3 pages above for multi-syllable).
+        for c in firstCharCandidates { appendUnique(c) }
+
+        // Single-syllable offline list must stay strictly frequency-sorted (常用 → 低频).
+        // English/AI interleaving (≈1/4 early-window quota) is applied later in InputEngine.
+        if isSingleSpan && primaryComplete {
+            let singles = allCandidates
+                .filter { $0.consumedSyllables == 1 && $0.source != .english && $0.source != .rawInput }
+                .sorted { $0.score > $1.score }
+            let others = allCandidates.filter {
+                !($0.consumedSyllables == 1 && $0.source != .english && $0.source != .rawInput)
             }
+            allCandidates = singles + others
         }
 
-        return Array(allCandidates.prefix(maxCandidates))
+        let cap = isSingleSpan ? max(maxCandidates, singleSylFetchLimit) : maxCandidates
+        return Array(allCandidates.prefix(cap))
     }
 
     /// Viterbi dynamic programming over syllable spans to construct fluent whole-sentence candidates.
     private func buildViterbiSentences(
         spans: [PinyinSpan],
         rawInputLength: Int,
-        topK: Int = 3
+        topK: Int = 3,
+        unprioritizedWords: Set<String> = []
     ) -> [Candidate] {
         let n = spans.count
         guard n >= 2 else { return [] }
@@ -882,13 +1306,18 @@ public final class LexiconStore: @unchecked Sendable {
             guard !dp[i].isEmpty else { continue }
             for len in 1...maxWordSpan where i + len <= n {
                 let subSpans = Array(spans[i..<(i + len)])
-                let entries = lookupFlexible(spans: subSpans, limit: len == 1 ? 4 : 3)
+                let entries = lookupFlexible(spans: subSpans, limit: len == 1 ? 4 : 3, unprioritizedWords: unprioritizedWords)
                 guard !entries.isEmpty else { continue }
 
                 for entry in entries {
+                    // Allow multi-char novel/user phrases (even probationary count==1) into Viterbi —
+                    // otherwise exact hits like 现实生活 lose to high-freq concatenations 显示+生活.
+                    if entry.isNovelProbationary && len < 2 { continue }
                     let prob = min(0.5, max(1.0, entry.freq) / corpusMass)
-                    // Mild multi-char cohesion bonus on top of true negative log-probability
-                    let wordScore = log10(prob) + Double(len - 1) * 0.35 - 0.15
+                    // Mild multi-char cohesion bonus on top of true negative log-probability.
+                    // Extra +0.55 for long exact chunks so whole phrases beat 2+2 concatenations.
+                    let longBonus = (len >= 3) ? 0.55 : 0.0
+                    let wordScore = log10(prob) + Double(len - 1) * 0.35 - 0.15 + longBonus
                     for prev in dp[i] {
                         let newPinyin = prev.pinyin.isEmpty ? entry.pinyin : (prev.pinyin + "'" + entry.pinyin)
                         dp[i + len].append(Path(

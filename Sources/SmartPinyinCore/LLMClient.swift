@@ -155,7 +155,8 @@ public final class LLMClient: @unchecked Sendable {
         timeoutSec: Double = 0.65
     ) async -> PredictPinyinResponse? {
         let ticket = nextPinyinTicket()
-        let candPayload: [[String: Any]] = baseCandidates.prefix(16).map { c in
+        // Send a wider offline strip so the daemon can pin first-3-pages common chars by base_score.
+        let candPayload: [[String: Any]] = baseCandidates.prefix(24).map { c in
             var dict: [String: Any] = [
                 "text": c.text,
                 "pinyin": c.pinyin,

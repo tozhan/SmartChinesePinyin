@@ -43,12 +43,6 @@ final class AcceptKeyEventTap: @unchecked Sendable {
         stop()
     }
 
-    var isInstalled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return eventTap != nil
-    }
-
     /// Update the live filter state whenever `InputEngine` state or settings change.
     func updateState(
         hasActiveClient: Bool,

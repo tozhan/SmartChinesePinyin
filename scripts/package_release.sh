@@ -1,49 +1,133 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Unified macOS offline release packager for both Apple Silicon (arm64 / MLX)
+# and Intel Mac (x86_64 / llama.cpp + GGUF).
+# Usage: ./scripts/package_release.sh [--arch arm64|x86_64]
+
+ARCH="arm64"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --arch)
+      ARCH="${2:-}"
+      shift 2
+      ;;
+    arm64|x86_64)
+      ARCH="$1"
+      shift
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--arch arm64|x86_64]"
+      exit 0
+      ;;
+    *)
+      echo "ERROR: Unknown argument: $1 (expected --arch arm64|x86_64)" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ "$ARCH" != "arm64" && "$ARCH" != "x86_64" ]]; then
+  echo "ERROR: Unsupported architecture '$ARCH' (expected arm64 or x86_64)" >&2
+  exit 1
+fi
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RELEASE_DIR="$ROOT/release"
-STAGE_DIR="$RELEASE_DIR/.staging"
 APP_NAME="SmartPinyin.app"
 PRODUCT_NAME="SmartChinesePinyin"
-ARCH="arm64"
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT/Resources/IMKit-Info.plist")"
 BUILD_NUM="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$ROOT/Resources/IMKit-Info.plist")"
 
-APP_BUNDLE="$RELEASE_DIR/$APP_NAME"
-COMP_PKG="$STAGE_DIR/${PRODUCT_NAME}-component.pkg"
 FINAL_PKG="$RELEASE_DIR/${PRODUCT_NAME}-${VERSION}-${ARCH}.pkg"
 FINAL_DMG="$RELEASE_DIR/${PRODUCT_NAME}-${VERSION}-${ARCH}.dmg"
 CHECKSUM_FILE="$RELEASE_DIR/${PRODUCT_NAME}-${VERSION}-${ARCH}.sha256.txt"
 
+if [[ "$ARCH" == "arm64" ]]; then
+  STAGE_DIR="$RELEASE_DIR/.staging"
+  APP_BUNDLE="$RELEASE_DIR/$APP_NAME"
+  COMP_PKG_NAME="${PRODUCT_NAME}-component.pkg"
+  PKG_ID="com.smartpinyin.inputmethod.SmartPinyin.pkg"
+  MODEL_REL="models/Qwen2.5-0.5B-4bit"
+  DIST_TITLE="SmartChinesePinyin ${VERSION}"
+  DMG_PKG_LABEL="安装 ${PRODUCT_NAME}.pkg"
+  DMG_VOLNAME="${PRODUCT_NAME} ${VERSION}"
+  ENGINE_LABEL="Apple Silicon arm64 · MLX"
+  BANNER_SUB="100% Offline Self-Contained macOS Input Method Release"
+else
+  STAGE_DIR="$RELEASE_DIR/.staging-x86_64"
+  APP_BUNDLE="$STAGE_DIR/app/$APP_NAME"
+  COMP_PKG_NAME="${PRODUCT_NAME}-component-${ARCH}.pkg"
+  PKG_ID="com.smartpinyin.inputmethod.SmartPinyin.x86_64.pkg"
+  MODEL_REL="models/Qwen2.5-0.5B-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+  DIST_TITLE="SmartChinesePinyin ${VERSION} (Intel)"
+  DMG_PKG_LABEL="安装 ${PRODUCT_NAME} (Intel).pkg"
+  DMG_VOLNAME="${PRODUCT_NAME} ${VERSION} Intel"
+  ENGINE_LABEL="Intel x86_64 · llama.cpp + GGUF"
+  BANNER_SUB="100% Offline Self-Contained llama.cpp + GGUF MacBook Release"
+  PY_X64_BASE="$ROOT/vendor/intel_runtime/py/cpython-3.13.2-macos-x86_64-none"
+  SITE_X64="$ROOT/vendor/intel_runtime/site-packages-x64"
+  LLAMA_X64_DIR="$ROOT/vendor/intel_runtime/llama_x64/llama-b12845"
+  GGUF_MODEL="$ROOT/models/Qwen2.5-0.5B-GGUF/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+  GGUF_CACHE="$ROOT/data/token_pinyin_cache_0c56514073f9.json"
+fi
+COMP_PKG="$STAGE_DIR/$COMP_PKG_NAME"
+
 echo "========================================================================"
-echo "  Packaging ${PRODUCT_NAME} v${VERSION} (build ${BUILD_NUM}, ${ARCH})"
-echo "  100% Offline Self-Contained macOS Input Method Release"
+echo "  Packaging ${PRODUCT_NAME} v${VERSION} (build ${BUILD_NUM}, ${ENGINE_LABEL})"
+echo "  ${BANNER_SUB}"
 echo "========================================================================"
 
 # ------------------------------------------------------------------------------
-# 1. Verify prerequisites & build Release Swift binary
+# 1. Verify prerequisites & build Release Swift binary (plus C bridge on x86_64)
 # ------------------------------------------------------------------------------
-echo "==> [1/8] Building Release Swift binary (SmartPinyinIM) ..."
-cd "$ROOT"
-swift build -c release --disable-sandbox
-
-BUILD_BIN="$ROOT/.build/release/SmartPinyinIM"
-[[ -x "$BUILD_BIN" ]] || { echo "ERROR: Release binary missing at $BUILD_BIN" >&2; exit 1; }
 [[ -f "$ROOT/data/lexicon.sqlite" ]] || { echo "ERROR: data/lexicon.sqlite missing!" >&2; exit 1; }
-[[ -f "$ROOT/models/Qwen2.5-0.5B-4bit/config.json" ]] || { echo "ERROR: models/Qwen2.5-0.5B-4bit missing!" >&2; exit 1; }
-[[ -x "$ROOT/llm_engine/.venv/bin/python" ]] || { echo "ERROR: llm_engine/.venv missing!" >&2; exit 1; }
+cd "$ROOT"
 
-BASE_PYTHON_PREFIX="$("$ROOT/llm_engine/.venv/bin/python" -c 'import sys; print(sys.base_prefix)')"
-echo "    Standalone CPython base: $BASE_PYTHON_PREFIX"
-[[ -x "$BASE_PYTHON_PREFIX/bin/python3.13" ]] || { echo "ERROR: CPython 3.13 missing in $BASE_PYTHON_PREFIX" >&2; exit 1; }
+if [[ "$ARCH" == "arm64" ]]; then
+  echo "==> [1/8] Building Release Swift binary (SmartPinyinIM, arm64) ..."
+  [[ -f "$ROOT/models/Qwen2.5-0.5B-4bit/config.json" ]] || { echo "ERROR: models/Qwen2.5-0.5B-4bit missing!" >&2; exit 1; }
+  [[ -x "$ROOT/llm_engine/.venv/bin/python" ]] || { echo "ERROR: llm_engine/.venv missing!" >&2; exit 1; }
+
+  BASE_PYTHON_PREFIX="$("$ROOT/llm_engine/.venv/bin/python" -c 'import sys; print(sys.base_prefix)')"
+  echo "    Standalone CPython base: $BASE_PYTHON_PREFIX"
+  [[ -x "$BASE_PYTHON_PREFIX/bin/python3.13" ]] || { echo "ERROR: CPython 3.13 missing in $BASE_PYTHON_PREFIX" >&2; exit 1; }
+
+  swift build -c release --disable-sandbox
+  BUILD_BIN="$ROOT/.build/release/SmartPinyinIM"
+else
+  echo "==> [1/8] Compiling x86_64 llama.cpp C bridge & Swift Release binary (SmartPinyinIM) ..."
+  [[ -x "$PY_X64_BASE/bin/python3.13" ]] || { echo "ERROR: x86_64 CPython missing at $PY_X64_BASE" >&2; exit 1; }
+  [[ -d "$SITE_X64/numpy" ]] || { echo "ERROR: x86_64 site-packages missing at $SITE_X64" >&2; exit 1; }
+  [[ -f "$LLAMA_X64_DIR/libllama.1.1.0.dylib" ]] || { echo "ERROR: llama.cpp x64 dylibs missing at $LLAMA_X64_DIR" >&2; exit 1; }
+  [[ -f "$GGUF_MODEL" ]] || { echo "ERROR: GGUF model missing at $GGUF_MODEL" >&2; exit 1; }
+
+  clang -arch x86_64 -mmacosx-version-min=14.0 -O2 -shared -fPIC \
+    -Wno-deprecated-declarations \
+    -I "$ROOT/vendor/intel_runtime/include" \
+    -L "$LLAMA_X64_DIR" \
+    -Wl,-install_name,@rpath/libsmartpinyin_llama.dylib \
+    -Wl,-rpath,@loader_path \
+    "$ROOT/llm_engine/llama_bridge.c" \
+    -lllama \
+    -o "$LLAMA_X64_DIR/libsmartpinyin_llama.dylib"
+
+  swift build -c release --arch x86_64 --disable-sandbox
+  BIN_DIR="$(swift build -c release --arch x86_64 --disable-sandbox --show-bin-path)"
+  BUILD_BIN="$BIN_DIR/SmartPinyinIM"
+  BASE_PYTHON_PREFIX="$PY_X64_BASE"
+fi
+
+[[ -x "$BUILD_BIN" ]] || { echo "ERROR: Release binary missing at $BUILD_BIN" >&2; exit 1; }
+lipo -info "$BUILD_BIN"
 
 # ------------------------------------------------------------------------------
 # 2. Assemble self-contained SmartPinyin.app bundle
 # ------------------------------------------------------------------------------
 echo "==> [2/8] Assembling self-contained $APP_BUNDLE ..."
-rm -rf "$STAGE_DIR" "$APP_BUNDLE" "$FINAL_PKG" "$FINAL_DMG" "$CHECKSUM_FILE"
+rm -rf "$STAGE_DIR" "$FINAL_PKG" "$FINAL_DMG" "$CHECKSUM_FILE"
+[[ "$ARCH" == "arm64" ]] && rm -rf "$APP_BUNDLE"
 mkdir -p "$RELEASE_DIR" \
          "$APP_BUNDLE/Contents/MacOS" \
          "$APP_BUNDLE/Contents/Resources/llm_engine" \
@@ -67,86 +151,93 @@ for LOC in Base en zh-Hans zh_CN; do
 STRINGS
 done
 
+# ------------------------------------------------------------------------------
+# 3. Generate macOS HiDPI menu-bar & App icons
+# ------------------------------------------------------------------------------
 echo "==> [3/8] Generating macOS HiDPI menu-bar & App icons ..."
 swift "$ROOT/scripts/generate_icons.swift" "$APP_BUNDLE/Contents/Resources"
 
-echo "==> [4/8] Bundling offline LLM engine, Qwen2.5-0.5B-4bit weights & relocatable Python/MLX runtime ..."
-# 4a. LLM daemon scripts
+# ------------------------------------------------------------------------------
+# 4. Bundle offline LLM engine, weights & relocatable CPython runtime
+# ------------------------------------------------------------------------------
+echo "==> [4/8] Bundling offline LLM engine, weights & relocatable CPython (${ARCH}) ..."
 cp "$ROOT/llm_engine/server.py" \
    "$ROOT/llm_engine/predictor.py" \
    "$ROOT/llm_engine/pinyin_index.py" \
    "$APP_BUNDLE/Contents/Resources/llm_engine/"
 
-# 4b. Active precomputed bilingual token-to-pinyin index cache
-ACTIVE_CACHE="$ROOT/data/token_pinyin_cache_462dcdc87406.json"
-if [[ -f "$ACTIVE_CACHE" ]]; then
-  cp "$ACTIVE_CACHE" "$APP_BUNDLE/Contents/Resources/data/"
+PY_DEST="$APP_BUNDLE/Contents/Resources/python"
+SIGN_DIRS=("$PY_DEST")
+
+if [[ "$ARCH" == "arm64" ]]; then
+  ACTIVE_CACHE="$ROOT/data/token_pinyin_cache_462dcdc87406.json"
+  if [[ -f "$ACTIVE_CACHE" ]]; then
+    cp "$ACTIVE_CACHE" "$APP_BUNDLE/Contents/Resources/data/"
+  else
+    echo "WARNING: Expected active cache $ACTIVE_CACHE not found; copying available cache JSON."
+    cp "$ROOT/data/"token_pinyin_cache_*.json "$APP_BUNDLE/Contents/Resources/data/" 2>/dev/null || true
+  fi
+
+  rsync -a --exclude='.DS_Store' --exclude='.cache' --exclude='*.lock' \
+    "$ROOT/models/Qwen2.5-0.5B-4bit/" \
+    "$APP_BUNDLE/Contents/Resources/models/Qwen2.5-0.5B-4bit/"
 else
-  echo "WARNING: Expected active cache $ACTIVE_CACHE not found; copying available cache JSON."
-  cp "$ROOT/data/"token_pinyin_cache_*.json "$APP_BUNDLE/Contents/Resources/data/" 2>/dev/null || true
+  cp "$ROOT/llm_engine/llama_backend.py" "$APP_BUNDLE/Contents/Resources/llm_engine/"
+  LLAMA_DEST="$APP_BUNDLE/Contents/Resources/llama"
+  mkdir -p "$LLAMA_DEST" "$APP_BUNDLE/Contents/Resources/models/Qwen2.5-0.5B-GGUF"
+  cp -a \
+    "$LLAMA_X64_DIR/libsmartpinyin_llama.dylib" \
+    "$LLAMA_X64_DIR/libllama.1.1.0.dylib" "$LLAMA_X64_DIR/libllama.1.dylib" "$LLAMA_X64_DIR/libllama.dylib" \
+    "$LLAMA_X64_DIR/libggml.1.1.1.dylib" "$LLAMA_X64_DIR/libggml.1.dylib" "$LLAMA_X64_DIR/libggml.dylib" \
+    "$LLAMA_X64_DIR/libggml-base.1.1.1.dylib" "$LLAMA_X64_DIR/libggml-base.1.dylib" "$LLAMA_X64_DIR/libggml-base.dylib" \
+    "$LLAMA_X64_DIR/libggml-cpu.1.1.1.dylib" "$LLAMA_X64_DIR/libggml-cpu.1.dylib" "$LLAMA_X64_DIR/libggml-cpu.dylib" \
+    "$LLAMA_X64_DIR/libggml-blas.1.1.1.dylib" "$LLAMA_X64_DIR/libggml-blas.1.dylib" "$LLAMA_X64_DIR/libggml-blas.dylib" \
+    "$LLAMA_X64_DIR/libggml-rpc.1.1.1.dylib" "$LLAMA_X64_DIR/libggml-rpc.1.dylib" "$LLAMA_X64_DIR/libggml-rpc.dylib" \
+    "$LLAMA_DEST/"
+  SIGN_DIRS=("$LLAMA_DEST" "$PY_DEST")
+
+  [[ -f "$GGUF_CACHE" ]] && cp "$GGUF_CACHE" "$APP_BUNDLE/Contents/Resources/data/"
+  cp "$GGUF_MODEL" "$APP_BUNDLE/Contents/Resources/models/Qwen2.5-0.5B-GGUF/"
 fi
 
-# 4c. Offline Qwen2.5-0.5B-4bit weights (no cache/junk files)
-rsync -a --exclude='.DS_Store' --exclude='.cache' --exclude='*.lock' \
-  "$ROOT/models/Qwen2.5-0.5B-4bit/" \
-  "$APP_BUNDLE/Contents/Resources/models/Qwen2.5-0.5B-4bit/"
-
-# 4d. Relocatable standalone CPython 3.13.2 runtime
-PY_DEST="$APP_BUNDLE/Contents/Resources/python"
+# Relocatable standalone CPython 3.13 runtime
 cp "$BASE_PYTHON_PREFIX/bin/python3.13" "$PY_DEST/bin/python3.13"
 ln -s python3.13 "$PY_DEST/bin/python3"
 ln -s python3.13 "$PY_DEST/bin/python"
 cp "$BASE_PYTHON_PREFIX/lib/libpython3.13.dylib" "$PY_DEST/lib/libpython3.13.dylib"
 chmod 755 "$PY_DEST/bin/python3.13" "$PY_DEST/lib/libpython3.13.dylib"
-
-# Strip absolute build-machine install_name from libpython3.13.dylib for 100% portability
 install_name_tool -id "@rpath/libpython3.13.dylib" "$PY_DEST/lib/libpython3.13.dylib"
 
 rsync -a \
-  --exclude='test' \
-  --exclude='tests' \
-  --exclude='idlelib' \
-  --exclude='tkinter' \
-  --exclude='turtledemo' \
-  --exclude='ensurepip' \
-  --exclude='lib2to3' \
-  --exclude='config-*' \
-  --exclude='site-packages' \
-  --exclude='__pycache__' \
-  --exclude='*.pyc' \
-  --exclude='*.pyo' \
+  --exclude='test' --exclude='tests' --exclude='idlelib' --exclude='tkinter' \
+  --exclude='turtledemo' --exclude='ensurepip' --exclude='lib2to3' \
+  --exclude='config-*' --exclude='site-packages' \
+  --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo' \
   "$BASE_PYTHON_PREFIX/lib/python3.13/" \
   "$PY_DEST/lib/python3.13/"
 
-# 4e. Runtime site-packages (excluding build/test-only packages like jieba, pytest, headers & pycache)
 mkdir -p "$PY_DEST/lib/python3.13/site-packages"
-rsync -a \
-  --exclude='jieba' \
-  --exclude='jieba-*.dist-info' \
-  --exclude='_pytest' \
-  --exclude='pytest' \
-  --exclude='pytest-*.dist-info' \
-  --exclude='pluggy' \
-  --exclude='pluggy-*.dist-info' \
-  --exclude='iniconfig' \
-  --exclude='iniconfig-*.dist-info' \
-  --exclude='mlx/include' \
-  --exclude='mlx/share' \
-  --exclude='mlx/lib/cmake' \
-  --exclude='__pycache__' \
-  --exclude='*.pyc' \
-  --exclude='*.pyo' \
-  --exclude='*.pyi' \
-  --exclude='*.a' \
-  --exclude='.DS_Store' \
-  "$ROOT/llm_engine/.venv/lib/python3.13/site-packages/" \
-  "$PY_DEST/lib/python3.13/site-packages/"
+if [[ "$ARCH" == "arm64" ]]; then
+  rsync -a \
+    --exclude='jieba' --exclude='jieba-*.dist-info' \
+    --exclude='_pytest' --exclude='pytest' --exclude='pytest-*.dist-info' \
+    --exclude='pluggy' --exclude='pluggy-*.dist-info' \
+    --exclude='iniconfig' --exclude='iniconfig-*.dist-info' \
+    --exclude='mlx/include' --exclude='mlx/share' --exclude='mlx/lib/cmake' \
+    --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo' --exclude='*.pyi' --exclude='*.a' --exclude='.DS_Store' \
+    "$ROOT/llm_engine/.venv/lib/python3.13/site-packages/" \
+    "$PY_DEST/lib/python3.13/site-packages/"
+else
+  rsync -a \
+    --exclude='__pycache__' --exclude='*.pyc' --exclude='*.pyo' --exclude='*.pyi' --exclude='*.a' \
+    --exclude='tests' --exclude='.DS_Store' \
+    "$SITE_X64/" \
+    "$PY_DEST/lib/python3.13/site-packages/"
+fi
 
 chmod -R u+w "$APP_BUNDLE"
 xattr -cr "$APP_BUNDLE" 2>/dev/null || true
-
-APP_SIZE_RAW="$(du -sh "$APP_BUNDLE" | awk '{print $1}')"
-echo "    Assembled self-contained $APP_NAME size: $APP_SIZE_RAW"
+echo "    Assembled self-contained $APP_NAME (${ARCH}) size: $(du -sh "$APP_BUNDLE" | awk '{print $1}')"
 
 # ------------------------------------------------------------------------------
 # 5. Bottom-up code signing & strict verification
@@ -178,11 +269,9 @@ else
   echo "    No Apple certificate found; using ad-hoc signing."
 fi
 
-# 5a. Sign every native .so and .dylib bottom-up
-find "$PY_DEST" -type f \( -name '*.so' -o -name '*.dylib' \) -print0 \
+find "${SIGN_DIRS[@]}" -type f \( -name '*.so' -o -name '*.dylib' \) -print0 \
   | xargs -0 -P 8 -I {} codesign "${SIGN_FLAGS[@]}" --sign "$APP_SIGN_ID" "{}"
 
-# 5b. Sign embedded python3.13 executable with Hardened Runtime Python entitlements
 if [[ "$APP_SIGN_ID" != "-" ]]; then
   codesign "${SIGN_FLAGS[@]}" \
     --entitlements "$ROOT/Resources/python-entitlements.plist" \
@@ -192,7 +281,6 @@ else
   codesign --force --sign - "$PY_DEST/bin/python3.13"
 fi
 
-# 5c. Sign main IMKit executable and outer SmartPinyin.app bundle
 codesign "${SIGN_FLAGS[@]}" --sign "$APP_SIGN_ID" "$APP_BUNDLE/Contents/MacOS/SmartPinyinIM"
 codesign "${SIGN_FLAGS[@]}" --sign "$APP_SIGN_ID" "$APP_BUNDLE"
 
@@ -202,10 +290,12 @@ codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
 # ------------------------------------------------------------------------------
 # 6. Isolated self-contained smoke test (zero workspace deps, read-only seal check!)
 # ------------------------------------------------------------------------------
-echo "==> [6/8] Running isolated self-contained MLX runtime smoke test from /tmp ..."
+echo "==> [6/8] Running isolated self-contained runtime smoke test (${ARCH}) from /tmp ..."
+SMOKE_PREFIX=()
+[[ "$ARCH" == "x86_64" ]] && SMOKE_PREFIX=(arch -x86_64)
 (
   cd /tmp
-  env -i \
+  "${SMOKE_PREFIX[@]}" env -i \
     HOME="$HOME" \
     PATH="/usr/bin:/bin" \
     HF_HUB_OFFLINE=1 \
@@ -213,24 +303,29 @@ echo "==> [6/8] Running isolated self-contained MLX runtime smoke test from /tmp
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONNOUSERSITE=1 \
     PYTHONHOME="$PY_DEST" \
-    "$PY_DEST/bin/python3" - "$APP_BUNDLE/Contents/Resources" <<'PY'
-import sys
+    "$PY_DEST/bin/python3" - "$APP_BUNDLE/Contents/Resources" "$ARCH" "$MODEL_REL" <<'PY'
+import platform, sys
 from pathlib import Path
 
 res_dir = Path(sys.argv[1])
+expected_arch = sys.argv[2]
+model_rel = sys.argv[3]
+if expected_arch == "x86_64":
+    assert platform.machine() == "x86_64", f"Expected x86_64, got {platform.machine()}"
+
 sys.path.insert(0, str(res_dir / "llm_engine"))
 from predictor import MLXPinyinPredictor
 
-pred = MLXPinyinPredictor(
-    str(res_dir / "models" / "Qwen2.5-0.5B-4bit"),
-    res_dir / "data",
-)
-r_next = pred.predict_next("smoke", "今天下午我们一起开一个产品评审", max_results=5)
+pred = MLXPinyinPredictor(str(res_dir / model_rel), res_dir / "data")
+if expected_arch == "x86_64":
+    assert pred.backend_name == "llama.cpp"
+
+r_next = pred.predict_next(f"smoke_{expected_arch}", "今天下午我们一起开一个产品评审", max_results=5)
 assert r_next["ok"] and len(r_next["predictions"]) >= 3, f"Bad predict_next: {r_next}"
-print("    [smoke] predict_next OK:", [p["text"] for p in r_next["predictions"][:4]], f"({r_next['latency_ms']}ms)")
+print(f"    [{expected_arch} smoke] predict_next OK:", [p["text"] for p in r_next["predictions"][:4]], f"({r_next['latency_ms']}ms)")
 
 r_py = pred.predict_pinyin(
-    task_id="smoke",
+    task_id=f"smoke_{expected_arch}",
     context="今天下午我们一起开一个产品评审",
     scheme="xiaohe",
     raw_input="h",
@@ -243,17 +338,16 @@ r_py = pred.predict_pinyin(
     max_results=5,
 )
 assert r_py["ok"] and r_py["candidates"][0]["text"] == "会", f"Bad predict_pinyin: {r_py}"
-print("    [smoke] predict_pinyin OK:", [c["text"] for c in r_py["candidates"][:4]], f"({r_py['latency_ms']}ms)")
+print(f"    [{expected_arch} smoke] predict_pinyin OK:", [c["text"] for c in r_py["candidates"][:4]], f"({r_py['latency_ms']}ms)")
 PY
 )
-# Re-verify codesign AFTER running to prove zero files inside the app bundle were mutated!
 codesign --verify --deep --strict "$APP_BUNDLE"
-echo "    ✅ Isolated smoke test + post-run codesign integrity PASSED!"
+echo "    ✅ Isolated ${ARCH} smoke test + post-run codesign integrity PASSED!"
 
 # ------------------------------------------------------------------------------
 # 7. Build formal macOS Installer (.pkg) installing to /Library/Input Methods/
 # ------------------------------------------------------------------------------
-echo "==> [7/8] Building formal macOS Installer (.pkg) -> /Library/Input Methods/ ..."
+echo "==> [7/8] Building formal macOS Installer (.pkg, ${ARCH}) -> /Library/Input Methods/ ..."
 PKG_ROOT="$STAGE_DIR/pkgroot"
 PKG_SCRIPTS="$STAGE_DIR/scripts"
 PKG_RES="$STAGE_DIR/resources"
@@ -261,7 +355,6 @@ mkdir -p "$PKG_ROOT" "$PKG_SCRIPTS" "$PKG_RES"
 
 ditto "$APP_BUNDLE" "$PKG_ROOT/$APP_NAME"
 
-# Prevent macOS Installer from relocating SmartPinyin.app to an existing dev build elsewhere on disk!
 cat > "$STAGE_DIR/component.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -294,7 +387,6 @@ if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "log
   if [[ -n "$CONSOLE_UID" ]]; then
     launchctl bootout "gui/${CONSOLE_UID}/com.smartpinyin.llmd" 2>/dev/null || true
   fi
-  # Remove any legacy dev copy in ~/Library/Input Methods so macOS never shows duplicate input sources
   if [[ -n "$CONSOLE_HOME" && -d "$CONSOLE_HOME/Library/Input Methods/SmartPinyin.app" ]]; then
     rm -rf "$CONSOLE_HOME/Library/Input Methods/SmartPinyin.app"
   fi
@@ -305,39 +397,39 @@ rm -rf "/Library/Input Methods/SmartPinyin.app"
 exit 0
 PREINSTALL
 
-cat > "$PKG_SCRIPTS/postinstall" <<'POSTINSTALL'
+cat > "$PKG_SCRIPTS/postinstall" <<POSTINSTALL
 #!/bin/bash
 set -u
 
 DEST_APP="/Library/Input Methods/SmartPinyin.app"
-PY_BIN="$DEST_APP/Contents/Resources/python/bin/python3"
-PY_HOME="$DEST_APP/Contents/Resources/python"
-SERVER_PY="$DEST_APP/Contents/Resources/llm_engine/server.py"
-MODEL_DIR="$DEST_APP/Contents/Resources/models/Qwen2.5-0.5B-4bit"
-DATA_DIR="$DEST_APP/Contents/Resources/data"
+PY_BIN="\$DEST_APP/Contents/Resources/python/bin/python3"
+PY_HOME="\$DEST_APP/Contents/Resources/python"
+SERVER_PY="\$DEST_APP/Contents/Resources/llm_engine/server.py"
+MODEL_ARG="\$DEST_APP/Contents/Resources/${MODEL_REL}"
+DATA_DIR="\$DEST_APP/Contents/Resources/data"
 
-chown -R root:wheel "$DEST_APP" 2>/dev/null || true
-chmod -R a+rX "$DEST_APP" 2>/dev/null || true
+chown -R root:wheel "\$DEST_APP" 2>/dev/null || true
+chmod -R a+rX "\$DEST_APP" 2>/dev/null || true
 
-CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || true)"
-if [[ -z "$CONSOLE_USER" || "$CONSOLE_USER" == "root" || "$CONSOLE_USER" == "loginwindow" ]]; then
+CONSOLE_USER="\$(stat -f "%Su" /dev/console 2>/dev/null || true)"
+if [[ -z "\$CONSOLE_USER" || "\$CONSOLE_USER" == "root" || "\$CONSOLE_USER" == "loginwindow" ]]; then
   exit 0
 fi
 
-CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || true)"
-CONSOLE_HOME="$(dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
-[[ -n "$CONSOLE_UID" && -n "$CONSOLE_HOME" ]] || exit 0
+CONSOLE_UID="\$(id -u "\$CONSOLE_USER" 2>/dev/null || true)"
+CONSOLE_HOME="\$(dscl . -read "/Users/\$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | awk '{print \$2}')"
+[[ -n "\$CONSOLE_UID" && -n "\$CONSOLE_HOME" ]] || exit 0
 
-APP_SUPPORT="$CONSOLE_HOME/Library/Application Support/SmartPinyin"
-LAUNCH_AGENTS="$CONSOLE_HOME/Library/LaunchAgents"
-PLIST="$LAUNCH_AGENTS/com.smartpinyin.llmd.plist"
+APP_SUPPORT="\$CONSOLE_HOME/Library/Application Support/SmartPinyin"
+LAUNCH_AGENTS="\$CONSOLE_HOME/Library/LaunchAgents"
+PLIST="\$LAUNCH_AGENTS/com.smartpinyin.llmd.plist"
 
-mkdir -p "$APP_SUPPORT" "$LAUNCH_AGENTS"
-if [[ -f "$DEST_APP/Contents/Resources/lexicon.sqlite" ]]; then
-  cp "$DEST_APP/Contents/Resources/lexicon.sqlite" "$APP_SUPPORT/lexicon.sqlite"
+mkdir -p "\$APP_SUPPORT" "\$LAUNCH_AGENTS"
+if [[ -f "\$DEST_APP/Contents/Resources/lexicon.sqlite" ]]; then
+  cp "\$DEST_APP/Contents/Resources/lexicon.sqlite" "\$APP_SUPPORT/lexicon.sqlite"
 fi
 
-cat > "$PLIST" <<EOF
+cat > "\$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -346,12 +438,12 @@ cat > "$PLIST" <<EOF
     <string>com.smartpinyin.llmd</string>
     <key>ProgramArguments</key>
     <array>
-        <string>${PY_BIN}</string>
-        <string>${SERVER_PY}</string>
+        <string>\${PY_BIN}</string>
+        <string>\${SERVER_PY}</string>
         <string>--model</string>
-        <string>${MODEL_DIR}</string>
+        <string>\${MODEL_ARG}</string>
         <string>--cache-dir</string>
-        <string>${DATA_DIR}</string>
+        <string>\${DATA_DIR}</string>
         <string>--socket</string>
         <string>/tmp/smart_pinyin_llm.sock</string>
     </array>
@@ -374,23 +466,20 @@ cat > "$PLIST" <<EOF
         <key>PYTHONNOUSERSITE</key>
         <string>1</string>
         <key>PYTHONHOME</key>
-        <string>${PY_HOME}</string>
+        <string>\${PY_HOME}</string>
     </dict>
 </dict>
 </plist>
 EOF
 
-chown -R "$CONSOLE_USER:staff" "$APP_SUPPORT" "$PLIST" 2>/dev/null || true
-chmod 644 "$PLIST" 2>/dev/null || true
+chown -R "\$CONSOLE_USER:staff" "\$APP_SUPPORT" "\$PLIST" 2>/dev/null || true
+chmod 644 "\$PLIST" 2>/dev/null || true
 
-# Refresh LaunchServices, flush stale per-container IntlDataCache.le files (which otherwise keep pointing
-# to deleted ~/Library/Input Methods/SmartPinyin.app and render a blank row in System Settings!),
-# and restart macOS input-method agents cleanly.
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST_APP" 2>/dev/null || true
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "\$DEST_APP" 2>/dev/null || true
 
-USER_CACHE_DIR="$(launchctl asuser "$CONSOLE_UID" sudo -u "$CONSOLE_USER" getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
-if [[ -n "$USER_CACHE_DIR" && -d "$USER_CACHE_DIR" ]]; then
-  find "$USER_CACHE_DIR" -maxdepth 2 -name 'com.apple.IntlDataCache.le*' -delete 2>/dev/null || true
+USER_CACHE_DIR="\$(launchctl asuser "\$CONSOLE_UID" sudo -u "\$CONSOLE_USER" getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
+if [[ -n "\$USER_CACHE_DIR" && -d "\$USER_CACHE_DIR" ]]; then
+  find "\$USER_CACHE_DIR" -maxdepth 2 -name 'com.apple.IntlDataCache.le*' -delete 2>/dev/null || true
 fi
 
 killall -9 SmartPinyinIM 2>/dev/null || true
@@ -400,10 +489,9 @@ killall imklaunchagent 2>/dev/null || true
 killall TextInputMenuAgent 2>/dev/null || true
 sleep 1
 
-# Register input source with macOS TIS using bundled Python + ctypes (ZERO Xcode CLT dependency!)
-launchctl asuser "$CONSOLE_UID" sudo -u "$CONSOLE_USER" \
-  env PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 PYTHONHOME="$PY_HOME" \
-  "$PY_BIN" -c '
+launchctl asuser "\$CONSOLE_UID" sudo -u "\$CONSOLE_USER" \\
+  env PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 PYTHONHOME="\$PY_HOME" \\
+  "\$PY_BIN" -c '
 import ctypes
 cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
 carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
@@ -418,13 +506,10 @@ carbon.TISRegisterInputSource(u)
 cf.CFRelease(u)
 ' 2>/dev/null || true
 
-# Start / reload the offline MLX LLM LaunchAgent for the console user (RunAtLoad starts it once cleanly)
-launchctl bootout "gui/${CONSOLE_UID}/com.smartpinyin.llmd" 2>/dev/null || true
+launchctl bootout "gui/\${CONSOLE_UID}/com.smartpinyin.llmd" 2>/dev/null || true
 pkill -f "SmartPinyin.app/Contents/Resources/llm_engine/server.py" 2>/dev/null || true
-launchctl bootstrap "gui/${CONSOLE_UID}" "$PLIST" 2>/dev/null || true
-
-# Pre-launch SmartPinyinIM in background so its XPC endpoint registers immediately with fresh imklaunchagent
-launchctl asuser "$CONSOLE_UID" sudo -u "$CONSOLE_USER" open -g "$DEST_APP" 2>/dev/null || true
+launchctl bootstrap "gui/\${CONSOLE_UID}" "\$PLIST" 2>/dev/null || true
+launchctl asuser "\$CONSOLE_UID" sudo -u "\$CONSOLE_USER" open -g "\$DEST_APP" 2>/dev/null || true
 
 exit 0
 POSTINSTALL
@@ -434,13 +519,31 @@ chmod 755 "$PKG_SCRIPTS/preinstall" "$PKG_SCRIPTS/postinstall"
 pkgbuild \
   --root "$PKG_ROOT" \
   --component-plist "$STAGE_DIR/component.plist" \
-  --identifier "com.smartpinyin.inputmethod.SmartPinyin.pkg" \
+  --identifier "$PKG_ID" \
   --version "$VERSION" \
   --install-location "/Library/Input Methods" \
   --scripts "$PKG_SCRIPTS" \
   "$COMP_PKG"
 
 # Styled macOS Installer wizard pages
+if [[ "$ARCH" == "arm64" ]]; then
+  WELCOME_TITLE="欢迎安装 SmartChinesePinyin ${VERSION}"
+  WELCOME_BADGES='<span class="badge">100% 本地离线 AI</span> <span class="badge">Apple Silicon 原生</span> <span class="badge">全拼 + 小鹤双拼</span>'
+  WELCOME_ENGINE='<b>本地离线 MLX AI 预测引擎</b>（内置 Qwen2.5-0.5B-4bit 模型与独立 Python/MLX 运行时，零网络请求、无需安装任何依赖）'
+  WELCOME_SYSREQ='Apple Silicon MacBook（M1 / M2 / M3 / M4 系列），macOS 14.0 及以上。'
+  LICENSE_MODEL='Qwen2.5-0.5B-4bit'
+  LICENSE_HW='本机 Apple Silicon 芯片上'
+  CONCLUSION_TITLE="SmartChinesePinyin ${VERSION} 安装完成！"
+else
+  WELCOME_TITLE="欢迎安装 SmartChinesePinyin ${VERSION}（Intel 版）"
+  WELCOME_BADGES='<span class="badge">Intel x86_64 原生</span> <span class="badge">100% 本地离线 llama.cpp AI</span> <span class="badge">全拼 + 小鹤双拼</span>'
+  WELCOME_ENGINE='<b>本地离线 llama.cpp AI 预测引擎</b>（内置 Qwen2.5-0.5B-Instruct Q4_K_M GGUF 模型与独立 x86_64 运行时，Apple Accelerate BLAS + AVX2 加速，零网络请求、无需安装任何依赖）'
+  WELCOME_SYSREQ='Intel 处理器 MacBook（x86_64），macOS 14.0 及以上。'
+  LICENSE_MODEL='Qwen2.5-0.5B Q4_K_M GGUF via llama.cpp'
+  LICENSE_HW='本机 CPU 上'
+  CONCLUSION_TITLE="SmartChinesePinyin ${VERSION}（Intel 版）安装完成！"
+fi
+
 cat > "$PKG_RES/welcome.html" <<HTML
 <!DOCTYPE html>
 <html lang="zh-CN">
@@ -452,16 +555,16 @@ li { margin: 5px 0; }
 .badge { display: inline-block; background: #eef4ff; color: #0a66ff; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; }
 </style></head>
 <body>
-  <h1>欢迎安装 SmartChinesePinyin ${VERSION}</h1>
-  <p><span class="badge">100% 本地离线 AI</span> <span class="badge">Apple Silicon 原生</span> <span class="badge">全拼 + 小鹤双拼</span></p>
+  <h1>${WELCOME_TITLE}</h1>
+  <p>${WELCOME_BADGES}</p>
   <p>本安装程序将把完整离线版 <b>SmartChinesePinyin</b> 系统输入法安装到 <code>/Library/Input Methods/SmartPinyin.app</code>，内置：</p>
   <ul>
-    <li><b>本地离线 MLX AI 预测引擎</b>（内置 Qwen2.5-0.5B-4bit 模型与独立 Python/MLX 运行时，零网络请求、无需安装任何依赖）</li>
+    <li>${WELCOME_ENGINE}</li>
     <li><b>全拼 + 官方小鹤双拼</b>、中英文智能混输与中英自动空格</li>
     <li><b>上下文感知与聊天区上下文理解</b>、上屏后零拼音智能续写</li>
     <li><b>原生 macOS 悬浮候选栏</b>（多主题、毛玻璃透明度、光标离开自动隐藏、小鹤双拼键位图）</li>
   </ul>
-  <p><b>系统要求：</b>Apple Silicon MacBook（M1 / M2 / M3 / M4 系列），macOS 14.0 及以上。</p>
+  <p><b>系统要求：</b>${WELCOME_SYSREQ}</p>
 </body>
 </html>
 HTML
@@ -475,7 +578,7 @@ h2 { font-size: 16px; margin-top: 0; }
 </style></head>
 <body>
   <h2>隐私与完全离线声明</h2>
-  <p>1. <b>零云端上传</b>：SmartChinesePinyin 的本地语言模型（Qwen2.5-0.5B-4bit）与词库（SQLite）完全运行在本机 Apple Silicon 芯片上，不建立任何 TCP 网络连接，不上传任何用户输入内容。</p>
+  <p>1. <b>零云端上传</b>：SmartChinesePinyin 的本地语言模型（${LICENSE_MODEL}）与词库（SQLite）完全运行在${LICENSE_HW}，不建立任何 TCP 网络连接，不上传任何用户输入内容。</p>
   <p>2. <b>密码与敏感信息多层隔离</b>：系统处于安全输入态（<code>IsSecureEventInputEnabled</code>）、密码框（<code>AXSecureTextField</code>）或常见密码管理器中时，自动暂停上下文记忆与 AI 预测；窗口上下文自动脱敏过滤 API Key、Token、银行卡号等敏感模式。</p>
   <p>3. <b>本地数据可控</b>：个人词频仅保存在本机 <code>~/Library/Application Support/SmartPinyin/user_history.sqlite</code>，可随时在偏好设置中压缩或通过卸载器彻底清除。</p>
 </body>
@@ -493,7 +596,7 @@ li { margin: 6px 0; }
 code { background: #f3f4f6; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
 </style></head>
 <body>
-  <h1>SmartChinesePinyin ${VERSION} 安装完成！</h1>
+  <h1>${CONCLUSION_TITLE}</h1>
   <p>请按以下 3 步启用输入法：</p>
   <ol>
     <li>打开「<b>系统设置</b>」→「<b>键盘</b>」→「<b>文字输入 / 输入法</b>」→ 点击「<b>编辑...</b>」。</li>
@@ -508,10 +611,10 @@ HTML
 cat > "$STAGE_DIR/distribution.xml" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-    <title>SmartChinesePinyin ${VERSION}</title>
+    <title>${DIST_TITLE}</title>
     <organization>com.smartpinyin.inputmethod</organization>
     <domains enable_localSystem="true" enable_currentUserHome="false" enable_anywhere="false"/>
-    <options customize="never" require-scripts="true" hostArchitectures="arm64"/>
+    <options customize="never" require-scripts="true" hostArchitectures="${ARCH}"/>
     <volume-check>
         <allowed-os-versions>
             <os-version min="14.0"/>
@@ -522,14 +625,14 @@ cat > "$STAGE_DIR/distribution.xml" <<XML
     <conclusion file="conclusion.html" mime-type="text/html"/>
     <choices-outline>
         <line choice="default">
-            <line choice="com.smartpinyin.inputmethod.SmartPinyin.pkg"/>
+            <line choice="${PKG_ID}"/>
         </line>
     </choices-outline>
     <choice id="default"/>
-    <choice id="com.smartpinyin.inputmethod.SmartPinyin.pkg" visible="false">
-        <pkg-ref id="com.smartpinyin.inputmethod.SmartPinyin.pkg"/>
+    <choice id="${PKG_ID}" visible="false">
+        <pkg-ref id="${PKG_ID}"/>
     </choice>
-    <pkg-ref id="com.smartpinyin.inputmethod.SmartPinyin.pkg" version="${VERSION}" onConclusion="none">${PRODUCT_NAME}-component.pkg</pkg-ref>
+    <pkg-ref id="${PKG_ID}" version="${VERSION}" onConclusion="none">${COMP_PKG_NAME}</pkg-ref>
 </installer-gui-script>
 XML
 
@@ -538,24 +641,19 @@ if [[ -z "$PKG_SIGN_ID" ]]; then
   PKG_SIGN_ID="$(security find-identity -v 2>/dev/null | awk -F'"' '/Developer ID Installer:/{print $2; exit}')"
 fi
 
+PRODUCTBUILD_ARGS=(
+  --distribution "$STAGE_DIR/distribution.xml"
+  --resources "$PKG_RES"
+  --package-path "$STAGE_DIR"
+)
 if [[ -n "$PKG_SIGN_ID" ]]; then
   echo "    Signing Installer .pkg with: $PKG_SIGN_ID"
-  productbuild \
-    --distribution "$STAGE_DIR/distribution.xml" \
-    --resources "$PKG_RES" \
-    --package-path "$STAGE_DIR" \
-    --sign "$PKG_SIGN_ID" \
-    "$FINAL_PKG"
+  PRODUCTBUILD_ARGS+=(--sign "$PKG_SIGN_ID")
 else
   echo "    Building Installer .pkg (unsigned installer wrapper; app bundle inside is signed with: $APP_SIGN_ID)"
-  productbuild \
-    --distribution "$STAGE_DIR/distribution.xml" \
-    --resources "$PKG_RES" \
-    --package-path "$STAGE_DIR" \
-    "$FINAL_PKG"
 fi
+productbuild "${PRODUCTBUILD_ARGS[@]}" "$FINAL_PKG"
 
-# Optional Apple Notarization when Developer ID + notarytool profile are configured
 if [[ -n "${SMART_PINYIN_NOTARY_PROFILE:-}" && -n "$PKG_SIGN_ID" ]]; then
   echo "    Submitting .pkg to Apple Notary Service (profile: $SMART_PINYIN_NOTARY_PROFILE) ..."
   xcrun notarytool submit "$FINAL_PKG" --keychain-profile "$SMART_PINYIN_NOTARY_PROFILE" --wait
@@ -565,11 +663,11 @@ fi
 # ------------------------------------------------------------------------------
 # 8. Build compressed macOS Disk Image (.dmg) + SHA-256 checksums
 # ------------------------------------------------------------------------------
-echo "==> [8/8] Creating macOS Disk Image (.dmg) & SHA-256 checksums ..."
+echo "==> [8/8] Creating macOS Disk Image (.dmg, ${ARCH}) & SHA-256 checksums ..."
 DMG_STAGE="$STAGE_DIR/dmg_root"
 mkdir -p "$DMG_STAGE"
 
-cp "$FINAL_PKG" "$DMG_STAGE/安装 ${PRODUCT_NAME}.pkg"
+cp "$FINAL_PKG" "$DMG_STAGE/${DMG_PKG_LABEL}"
 
 cat > "$DMG_STAGE/卸载 ${PRODUCT_NAME}.command" <<'UNINSTALL'
 #!/usr/bin/env bash
@@ -617,11 +715,11 @@ UNINSTALL
 chmod 755 "$DMG_STAGE/卸载 ${PRODUCT_NAME}.command"
 
 cat > "$DMG_STAGE/使用与安装说明.txt" <<TXT
-SmartChinesePinyin v${VERSION} (Apple Silicon arm64 · 100% 本地离线版)
+SmartChinesePinyin v${VERSION} (${ENGINE_LABEL} · 100% 本地离线版)
 ================================================================
 
 【一、安装步骤】
-1. 双击本镜像中的「安装 SmartChinesePinyin.pkg」，按向导提示完成安装。
+1. 双击本镜像中的「${DMG_PKG_LABEL}」，按向导提示完成安装。
    （若在其他 MacBook 上首次打开提示“无法验证开发者”，请右键点击安装包选择「打开」，
    或在「系统设置 → 隐私与安全性」底部点击「仍要打开」。）
 2. 安装完成后，打开：
@@ -633,7 +731,7 @@ SmartChinesePinyin v${VERSION} (Apple Silicon arm64 · 100% 本地离线版)
    以启用聊天区/窗口上下文理解、光标离开自动隐藏与 Tab/Enter 防穿透。
 
 【二、核心特性】
-- 100% 本地离线：内置 Qwen2.5-0.5B-4bit 模型与独立 MLX 运行时，零网络请求。
+- 100% 本地离线：内置 ${LICENSE_MODEL} 离线模型与独立运行时，零网络请求。
 - 双模式输入：支持全拼与官方小鹤双拼（菜单栏可随时切换并查看键位图）。
 - 中英智能混输：大写字母自动进英文模式、中英间与英文间自动插空格。
 - 上屏后 AI 续写：默认左⌘（可在偏好设置自定义）一键采纳，绝不误触空格。
@@ -644,17 +742,23 @@ SmartChinesePinyin v${VERSION} (Apple Silicon arm64 · 100% 本地离线版)
 TXT
 
 hdiutil create \
-  -volname "${PRODUCT_NAME} ${VERSION}" \
+  -volname "$DMG_VOLNAME" \
   -srcfolder "$DMG_STAGE" \
   -ov \
   -format UDZO \
   -imagekey zlib-level=6 \
   "$FINAL_DMG"
 
-# Clean temporary staging directory, keep clean release artifacts
+# Keep standalone signed bundle cleanly named & unregistered from LaunchServices
+if [[ "$ARCH" == "x86_64" ]]; then
+  rm -rf "$RELEASE_DIR/SmartPinyin-Intel.app"
+  mv "$APP_BUNDLE" "$RELEASE_DIR/SmartPinyin-Intel.app"
+  FINAL_APP_COPY="$RELEASE_DIR/SmartPinyin-Intel.app"
+else
+  FINAL_APP_COPY="$APP_BUNDLE"
+fi
 rm -rf "$STAGE_DIR"
-# Ensure workspace release/SmartPinyin.app does NOT linger in LaunchServices alongside /Library/Input Methods/SmartPinyin.app
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$APP_BUNDLE" 2>/dev/null || true
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$FINAL_APP_COPY" 2>/dev/null || true
 
 (
   cd "$RELEASE_DIR"
@@ -663,7 +767,7 @@ rm -rf "$STAGE_DIR"
 
 echo ""
 echo "========================================================================"
-echo "✅ Formal MacBook Release Built Successfully!"
+echo "✅ Formal MacBook Release (${ARCH}) Built Successfully!"
 echo "========================================================================"
 ls -lh "$FINAL_PKG" "$FINAL_DMG" "$CHECKSUM_FILE"
 echo ""

@@ -878,41 +878,14 @@ class MLXPinyinPredictor:
             )
 
         scored_items.sort(key=lambda x: x["score"], reverse=True)
-
-        # UX Guardrails:
-        # 1. When typing lowercase valid Chinese pinyin (`not english_mode and not prefer_english`),
-        #    a partial-prefix English word (`DES` on `de`) MUST NEVER steal Position #1 from Chinese (`的`)!
-        # 2. Position #1 (Space bar default) MUST NEVER be a longer proactive AI continuation
-        #    (`len(text) > total_syls`) whenever an exact-length candidate exists.
-        # 3. Interleave up to 3 concise AI extensions (`<= total_syls + 2` chars) cleanly after #1.
         if not english_mode and primary_syls:
-            if not prefer_english and scored_items and scored_items[0]["_is_partial_en"]:
-                first_non_partial = next(
-                    (i for i, it in enumerate(scored_items) if not it["_is_partial_en"] and not it["_is_longer_zh_ext"]),
-                    None,
-                )
-                if first_non_partial is not None:
-                    top_zh = scored_items.pop(first_non_partial)
-                    scored_items.insert(0, top_zh)
-
-            exact_items = [it for it in scored_items if not it["_is_longer_zh_ext"]]
-            longer_exts = [it for it in scored_items if it["_is_longer_zh_ext"]]
-            if exact_items and longer_exts:
-                top_exts = longer_exts[:3]
-                reordered: List[Dict[str, Any]] = [exact_items[0]]
-                ei = 1
-                xi = 0
-                if top_exts[0]["score"] >= exact_items[0]["score"] - 2.0:
-                    reordered.append(top_exts[0])
-                    xi = 1
-                while ei < len(exact_items) or xi < len(top_exts):
-                    if ei < len(exact_items):
-                        reordered.append(exact_items[ei])
-                        ei += 1
-                    if xi < len(top_exts):
-                        reordered.append(top_exts[xi])
-                        xi += 1
-                scored_items = reordered
+            scored_items = self._apply_ux_guardrails(
+                scored_items=scored_items,
+                pool=pool,
+                total_syls=total_syls,
+                all_complete=all(primary_flags),
+                prefer_english=prefer_english,
+            )
 
         final_candidates = [
             {k: v for k, v in it.items() if not k.startswith("_")}
@@ -926,6 +899,61 @@ class MLXPinyinPredictor:
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "kv_cache_hit": hit,
         }
+
+    @staticmethod
+    def _apply_ux_guardrails(
+        scored_items: List[Dict[str, Any]],
+        pool: Dict[str, Dict[str, Any]],
+        total_syls: int,
+        all_complete: bool,
+        prefer_english: bool,
+    ) -> List[Dict[str, Any]]:
+        """Post-ranking guardrails keeping Space-bar defaults crisp while surfacing proactive AI extensions."""
+        items = list(scored_items)
+        # 1. Partial English prefix (`DES` on `de`) must never steal Position #1 from Chinese (`的`);
+        #    exact-match English (`Cache` on `cache`) remains eligible to win when strongly favored by context.
+        if not prefer_english and items and items[0]["_is_partial_en"]:
+            first_non_partial = next(
+                (i for i, it in enumerate(items) if not it["_is_partial_en"] and not it["_is_longer_zh_ext"]),
+                None,
+            )
+            if first_non_partial is not None:
+                items.insert(0, items.pop(first_non_partial))
+
+        # 2. For complete single-syllable inputs (`de`, `yi`, `dui`), keep high-frequency dictionary
+        #    anchors (`base_score >= 11.0`, e.g. 的/得/地) ahead of low-frequency homophones.
+        if not prefer_english and total_syls == 1 and all_complete:
+            anchors = [
+                it for it in items
+                if not it["_is_partial_en"] and not it["_is_longer_zh_ext"]
+                and not str(it.get("source", "")).startswith("llm_english")
+                and float(pool.get(it["text"], {}).get("base_score", 0.0)) >= 11.0
+            ]
+            if anchors:
+                anchors.sort(key=lambda it: float(pool.get(it["text"], {}).get("base_score", 0.0)), reverse=True)
+                anchor_texts = {it["text"] for it in anchors}
+                items = anchors + [it for it in items if it["text"] not in anchor_texts]
+
+        # 3. Position #1 must remain exact-length; interleave up to 3 concise proactive AI continuations right after #1.
+        exact_items = [it for it in items if not it["_is_longer_zh_ext"]]
+        longer_exts = [it for it in items if it["_is_longer_zh_ext"]]
+        if exact_items and longer_exts:
+            top_exts = longer_exts[:3]
+            reordered: List[Dict[str, Any]] = [exact_items[0]]
+            ei, xi = 1, 0
+            if top_exts[0]["score"] >= exact_items[0]["score"] - 2.0:
+                reordered.append(top_exts[0])
+                xi = 1
+            while ei < len(exact_items) or xi < len(top_exts):
+                if ei < len(exact_items):
+                    reordered.append(exact_items[ei])
+                    ei += 1
+                if xi < len(top_exts):
+                    reordered.append(top_exts[xi])
+                    xi += 1
+            items = reordered
+
+        return items
 
     def _score_english_candidate(
         self,

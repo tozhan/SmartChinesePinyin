@@ -2,6 +2,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=_imkit_common.sh
+source "$ROOT/scripts/_imkit_common.sh"
+
 IM_DIR="$HOME/Library/Input Methods"
 DEST_IM="$IM_DIR/SmartPinyin.app"
 APP_SUPPORT="$HOME/Library/Application Support/SmartPinyin"
@@ -13,67 +16,24 @@ fi
 mkdir -p "$IM_DIR" "$APP_SUPPORT"
 
 echo "==> Installing SmartPinyin.app to $IM_DIR ..."
-rm -rf "$DEST_IM" "$IM_DIR/SmartPinyinStudio.app"
+sp_unregister_workspace_bundles "$ROOT"
+rm -rf "$DEST_IM"
 cp -R "$ROOT/dist/SmartPinyin.app" "$DEST_IM"
 
 if [[ -f "$ROOT/data/lexicon.sqlite" ]]; then
   cp "$ROOT/data/lexicon.sqlite" "$APP_SUPPORT/lexicon.sqlite"
 fi
 
-echo "==> Restarting SmartPinyinIM & TextInputMenuAgent so new binary loads immediately ..."
-killall -9 SmartPinyinIM SmartPinyinStudio 2>/dev/null || true
-killall TextInputMenuAgent 2>/dev/null || true
+echo "==> Registering & enabling input source with macOS Text Input Services ..."
+sp_register_and_enable_imkit "$DEST_IM"
 
-echo "==> Registering input source with macOS Text Input Services ..."
-swift - <<SWIFT "$DEST_IM"
-import Carbon
-import Foundation
-let url = URL(fileURLWithPath: CommandLine.arguments[1]) as CFURL
-let status = TISRegisterInputSource(url)
-print("TISRegisterInputSource status:", status)
-SWIFT
-
-killall TextInputMenuAgent 2>/dev/null || true
-
-echo "==> Installing LaunchAgent for auto-starting the 100% offline MLX LLM daemon ..."
-LAUNCH_AGENTS="$HOME/Library/LaunchAgents"
-PLIST="$LAUNCH_AGENTS/com.smartpinyin.llmd.plist"
-mkdir -p "$LAUNCH_AGENTS"
-cat > "$PLIST" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.smartpinyin.llmd</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>$ROOT/llm_engine/.venv/bin/python</string>
-        <string>$ROOT/llm_engine/server.py</string>
-        <string>--socket</string>
-        <string>/tmp/smart_pinyin_llm.sock</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>/tmp/smart_pinyin_llm.log</string>
-    <key>StandardErrorPath</key>
-    <string>/tmp/smart_pinyin_llm.log</string>
-    <key>EnvironmentVariables</key>
-    <dict>
-        <key>HF_HUB_OFFLINE</key>
-        <string>1</string>
-        <key>TRANSFORMERS_OFFLINE</key>
-        <string>1</string>
-    </dict>
-</dict>
-</plist>
-EOF
-
-launchctl unload "$PLIST" 2>/dev/null || true
-launchctl load "$PLIST" 2>/dev/null || true
+echo "==> Installing LaunchAgent for auto-starting the 100% offline MLX LLM daemon (local workspace dev mode) ..."
+sp_write_llmd_launchagent \
+  "$HOME/Library/LaunchAgents/com.smartpinyin.llmd.plist" \
+  "$ROOT/llm_engine/.venv/bin/python" \
+  "$ROOT/llm_engine/server.py" \
+  "$ROOT/models/Qwen2.5-0.5B-4bit" \
+  "$ROOT/data"
 
 echo ""
 echo "✅ SmartChinesePinyin system input method installed!"

@@ -35,6 +35,7 @@ final class SmartPinyinController: IMKInputController {
                 runtime.activeClient = textClient
                 runtime.ensureEventTapReady()
                 let bundleId = textClient.bundleIdentifier() ?? "unknown.app"
+                NSLog("[SmartPinyinIM] activateServer client=%@", bundleId)
                 runtime.resetCaretCache(for: bundleId)
                 runtime.engine.activateTask(id: bundleId, title: bundleId)
                 // Only sync surrounding text silently — never pop up candidate/recommend dialog on click or focus!
@@ -54,10 +55,13 @@ final class SmartPinyinController: IMKInputController {
             if runtime.engine.isComposing {
                 let raw = runtime.engine.currentSnapshot.committedPrefix + runtime.engine.currentSnapshot.rawInput
                 runtime.engine.cancelComposition()
+                // Use `apply(.commit)` so deferred empty-mark clear is cancelled and insertText
+                // replaces composition atomically (same Youdao WKWebView race as Space/Enter commit).
                 if let textClient = sender as? (any IMKTextInput & NSObjectProtocol), !raw.isEmpty {
-                    textClient.insertText(raw, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+                    runtime.apply(action: .commit(raw), to: textClient)
                 }
             }
+            runtime.engine.flushPendingLearningsIfSurvived()
             runtime.engine.resetImmediateAutoSpaceBoundary()
             runtime.candidatePanel.hide()
             runtime.statusBarPanel.hide()
@@ -135,14 +139,23 @@ final class SmartPinyinController: IMKInputController {
                 }
             }
             let selName = NSStringFromSelector(aSelector)
+            let isDestructiveDelete = selName == "deleteForward:"
+                || selName == "deleteWordForward:"
+                || selName == "deleteWordBackward:"
+                || selName == "deleteToBeginningOfLine:"
+                || selName == "deleteToEndOfLine:"
             let isCursorCommand = selName.hasPrefix("move")
                 || selName.hasPrefix("scroll")
                 || selName.hasPrefix("page")
                 || selName.hasPrefix("select")
-                || selName == "deleteForward:"
-                || selName == "deleteWordForward:"
                 || selName == "insertTab:"
-            if isCursorCommand {
+            if isDestructiveDelete {
+                runtime.engine.noteHostDestructiveEdit(.wordOrLineDelete)
+                runtime.windowContextReader.invalidateThrottle(for: textClient?.bundleIdentifier())
+            } else if isCursorCommand {
+                runtime.engine.noteHostCursorMoved()
+            }
+            if isDestructiveDelete || isCursorCommand {
                 runtime.engine.resetImmediateAutoSpaceBoundary()
                 if snap.mode == .nextPredict || (!runtime.engine.isComposing && snap.llmStatus.isPredicting) {
                     runtime.dismissCandidatePanelForCursorDeparture(clearClientMarkedText: false)
@@ -170,7 +183,7 @@ final class SmartPinyinController: IMKInputController {
                 let primaryMask: NSEvent.ModifierFlags = [.shift, .control, .option, .command]
                 let mods = event.modifierFlags.intersection(primaryMask)
                 let code = event.keyCode
-                let expectedFlag = Self.modifierFlag(forKeyCode: code)
+                let expectedFlag = IMRuntime.modifierFlag(forKeyCode: code)
 
                 if let flag = expectedFlag {
                     if mods == flag {
@@ -180,9 +193,10 @@ final class SmartPinyinController: IMKInputController {
                         // Standalone modifier tap released cleanly!
                         pendingModifierTapKeyCode = nil
                         let settings = runtime.engine.settings
+                        let curMode = runtime.engine.currentSnapshot.mode
                         if settings.effectiveAcceptKeyIsModifier,
                            settings.effectiveAcceptKeyCode == code,
-                           runtime.engine.currentSnapshot.mode == .nextPredict {
+                           (curMode == .nextPredict || curMode == .composing) {
                             runtime.markModifierAcceptHandled()
                             let action = runtime.engine.handle(.acceptRecommend)
                             runtime.apply(action: action, to: textClient)
@@ -231,8 +245,24 @@ final class SmartPinyinController: IMKInputController {
             }
 
             // Never hijack Command / Control / Option shortcuts (Cmd+Left, Ctrl+A, Opt+Left, Cmd+C/V/K/L/Tab, Cmd+Enter, etc.)
-            // AND always reset the same-line auto-space boundary + dismiss any open candidate bar!
+            // Detect destructive host edits (Cmd+Z, Cmd+X, Opt/Cmd+Backspace) so pending typo learning is rolled back/verified,
+            // and always reset the same-line auto-space boundary + dismiss any open candidate bar!
             if mods.contains(.command) || mods.contains(.control) || mods.contains(.option) {
+                let primaryOnly = mods.intersection([.command, .control, .option, .shift])
+                let lowChar = event.charactersIgnoringModifiers?.lowercased()
+                let bundleId = textClient?.bundleIdentifier()
+                if primaryOnly == .command && lowChar == "z" {
+                    runtime.engine.noteHostDestructiveEdit(.undo)
+                    runtime.windowContextReader.invalidateThrottle(for: bundleId)
+                } else if primaryOnly == .command && lowChar == "x" {
+                    runtime.engine.noteHostDestructiveEdit(.cut)
+                    runtime.windowContextReader.invalidateThrottle(for: bundleId)
+                } else if Int(event.keyCode) == kVK_Delete && (mods.contains(.option) || mods.contains(.command)) {
+                    runtime.engine.noteHostDestructiveEdit(.wordOrLineDelete)
+                    runtime.windowContextReader.invalidateThrottle(for: bundleId)
+                } else {
+                    runtime.engine.noteHostCursorMoved()
+                }
                 runtime.engine.resetImmediateAutoSpaceBoundary()
                 let snap = runtime.engine.currentSnapshot
                 if snap.mode != .hidden || runtime.engine.isComposing || snap.llmStatus.isPredicting {
@@ -244,6 +274,12 @@ final class SmartPinyinController: IMKInputController {
             // Explicit cursor-navigation / selection keys (Home, End, PageUp, PageDown, ForwardDelete, Shift+Arrow):
             // reset same-line auto-space boundary, dismiss candidate bar, and pass through cleanly.
             if Self.isCursorNavigationKey(keyCode: event.keyCode, mods: mods) {
+                if Int(event.keyCode) == kVK_ForwardDelete {
+                    runtime.engine.noteHostDestructiveEdit(.wordOrLineDelete)
+                    runtime.windowContextReader.invalidateThrottle(for: textClient?.bundleIdentifier())
+                } else {
+                    runtime.engine.noteHostCursorMoved()
+                }
                 runtime.engine.resetImmediateAutoSpaceBoundary()
                 let snap = runtime.engine.currentSnapshot
                 if snap.mode != .hidden || runtime.engine.isComposing || snap.llmStatus.isPredicting {
@@ -301,35 +337,26 @@ final class SmartPinyinController: IMKInputController {
             let runtime = IMRuntime.shared
             let settings = runtime.engine.settings
 
-            let fullItem = NSMenuItem(title: "全拼模式", action: #selector(selectFullPinyin(_:)), keyEquivalent: "")
-            fullItem.state = (settings.scheme == .fullPinyin) ? .on : .off
-            fullItem.target = self
-            menu.addItem(fullItem)
+            func addItem(_ title: String, action: Selector, checked: Bool? = nil) {
+                let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+                if let checked { item.state = checked ? .on : .off }
+                item.target = self
+                menu.addItem(item)
+            }
 
-            let xiaoheItem = NSMenuItem(title: "小鹤双拼模式", action: #selector(selectXiaohe(_:)), keyEquivalent: "")
-            xiaoheItem.state = (settings.scheme == .xiaohe) ? .on : .off
-            xiaoheItem.target = self
-            menu.addItem(xiaoheItem)
-
+            addItem("全拼模式", action: #selector(selectFullPinyin(_:)), checked: settings.scheme == .fullPinyin)
+            addItem("小鹤双拼模式", action: #selector(selectXiaohe(_:)), checked: settings.scheme == .xiaohe)
             menu.addItem(.separator())
 
-            let llmItem = NSMenuItem(title: "启用本地离线 LLM 预测", action: #selector(toggleLLM(_:)), keyEquivalent: "")
-            llmItem.state = settings.enableLLMPrediction ? .on : .off
-            llmItem.target = self
-            menu.addItem(llmItem)
-
-            let nextItem = NSMenuItem(
-                title: "启用上屏后 AI 续写预测（采纳键：\(settings.effectiveAcceptKeyBadge)）",
+            addItem("启用本地离线 LLM 预测", action: #selector(toggleLLM(_:)), checked: settings.enableLLMPrediction)
+            addItem(
+                "启用上屏后 AI 续写预测（采纳键：\(settings.effectiveAcceptKeyBadge)）",
                 action: #selector(toggleNextPredict(_:)),
-                keyEquivalent: ""
+                checked: settings.enableNextInputPrediction
             )
-            nextItem.state = settings.enableNextInputPrediction ? .on : .off
-            nextItem.target = self
-            menu.addItem(nextItem)
 
             // NOTE: macOS IMKit's TextInputMenuAgent XPC proxy only reliably dispatches TOP-LEVEL NSMenuItems
-            // (nested submenu items often fail to forward selectors back to IMKInputController).
-            // Expose the most common accept keys directly as flat top-level items; full customization & recording live in Preferences.
+            // with explicit selectors; expose common accept keys directly and leave full customization in Preferences.
             let quickAcceptKeys: [(RecommendAcceptKey, Selector)] = [
                 (.leftCommand, #selector(selectAcceptKeyLeftCommand(_:))),
                 (.rightCommand, #selector(selectAcceptKeyRightCommand(_:))),
@@ -338,39 +365,21 @@ final class SmartPinyinController: IMKInputController {
                 (.rightOption, #selector(selectAcceptKeyRightOption(_:))),
             ]
             for (keyPreset, sel) in quickAcceptKeys {
-                let item = NSMenuItem(
-                    title: "采纳推荐键：\(keyPreset.displayName)",
-                    action: sel,
-                    keyEquivalent: ""
-                )
-                item.state = (settings.recommendAcceptKey == keyPreset) ? .on : .off
-                item.target = self
-                menu.addItem(item)
+                addItem("采纳推荐键：\(keyPreset.displayName)", action: sel, checked: settings.recommendAcceptKey == keyPreset)
             }
 
-            let chatCtxItem = NSMenuItem(title: "阅读窗口与聊天区上下文（自动脱敏）", action: #selector(toggleWindowContext(_:)), keyEquivalent: "")
-            chatCtxItem.state = (settings.enableWindowContextReading && settings.includeChatAreaContext) ? .on : .off
-            chatCtxItem.target = self
-            menu.addItem(chatCtxItem)
-
-            let autoSpaceItem = NSMenuItem(title: "中英混合自动插入空格", action: #selector(toggleAutoSpace(_:)), keyEquivalent: "")
-            autoSpaceItem.state = settings.autoSpaceBetweenZhAndEn ? .on : .off
-            autoSpaceItem.target = self
-            menu.addItem(autoSpaceItem)
-
-            let statusBarItem = NSMenuItem(title: "显示悬浮状态栏", action: #selector(toggleStatusBar(_:)), keyEquivalent: "")
-            statusBarItem.state = settings.showFloatingStatusBar ? .on : .off
-            statusBarItem.target = self
-            menu.addItem(statusBarItem)
+            addItem(
+                "阅读窗口与聊天区上下文（自动脱敏）",
+                action: #selector(toggleWindowContext(_:)),
+                checked: settings.enableWindowContextReading && settings.includeChatAreaContext
+            )
+            addItem("中英混合自动插入空格", action: #selector(toggleAutoSpace(_:)), checked: settings.autoSpaceBetweenZhAndEn)
+            addItem("显示悬浮状态栏", action: #selector(toggleStatusBar(_:)), checked: settings.showFloatingStatusBar)
 
             let frostedTitle = settings.useFrostedGlass
                 ? "毛玻璃效果（不透明率 \(Int(round(settings.candidateOpacity * 100)))%）"
                 : "毛玻璃效果"
-            let frostedItem = NSMenuItem(title: frostedTitle, action: #selector(toggleFrostedGlass(_:)), keyEquivalent: "")
-            frostedItem.state = settings.useFrostedGlass ? .on : .off
-            frostedItem.target = self
-            menu.addItem(frostedItem)
-
+            addItem(frostedTitle, action: #selector(toggleFrostedGlass(_:)), checked: settings.useFrostedGlass)
             menu.addItem(.separator())
 
             let positionActions: [(CandidatePositionMode, Selector)] = [
@@ -379,85 +388,35 @@ final class SmartPinyinController: IMKInputController {
                 (.bottomDocked, #selector(selectPositionBottomDocked(_:))),
             ]
             for (mode, sel) in positionActions {
-                let item = NSMenuItem(title: "位置：\(mode.displayName)", action: sel, keyEquivalent: "")
-                item.state = (settings.candidatePositionMode == mode) ? .on : .off
-                item.target = self
-                menu.addItem(item)
+                addItem("位置：\(mode.displayName)", action: sel, checked: settings.candidatePositionMode == mode)
             }
 
             menu.addItem(.separator())
-
-            let ctxLen = runtime.engine.currentSnapshot.taskContextLength
-            let clearItem = NSMenuItem(
-                title: "清空当前任务上下文（已记忆 \(ctxLen) 字）",
-                action: #selector(clearContext(_:)),
-                keyEquivalent: ""
-            )
-            clearItem.target = self
-            menu.addItem(clearItem)
-
-            let prefsItem = NSMenuItem(
-                title: "偏好设置与小鹤双拼键位图...",
-                action: #selector(showPreferences(_:)),
-                keyEquivalent: ""
-            )
-            prefsItem.target = self
-            menu.addItem(prefsItem)
+            addItem("清空当前任务上下文（已记忆 \(runtime.engine.currentSnapshot.taskContextLength) 字）", action: #selector(clearContext(_:)))
+            runtime.engine.flushEnglishModeWordIfNeeded()
+            let today = runtime.engine.typingStats.todayTotals()
+            addItem("输入统计（今日 \(today.zhChars) 字 · \(today.enWords) 词）...", action: #selector(showTypingStats(_:)))
+            addItem("偏好设置与小鹤双拼键位图...", action: #selector(showPreferences(_:)))
         }
         return menu
     }
 
-    @objc private func selectFullPinyin(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.setScheme(.fullPinyin) }
-    }
-
-    @objc private func selectXiaohe(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.setScheme(.xiaohe) }
-    }
-
-    @objc private func toggleLLM(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.settings.enableLLMPrediction.toggle() }
-    }
-
-    @objc private func toggleNextPredict(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.settings.enableNextInputPrediction.toggle() }
-    }
-
-    @objc private func selectAcceptKeyTab(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.settings.recommendAcceptKey = .tab }
-    }
-
-    @objc private func selectAcceptKeyRightCommand(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.settings.recommendAcceptKey = .rightCommand }
-    }
-
-    @objc private func selectAcceptKeyLeftCommand(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.settings.recommendAcceptKey = .leftCommand }
-    }
-
-    @objc private func selectAcceptKeyLeftControl(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.settings.recommendAcceptKey = .leftControl }
-    }
-
-    @objc private func selectAcceptKeyRightOption(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.settings.recommendAcceptKey = .rightOption }
-    }
-
-    @objc private func selectAcceptKeyRightShift(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.settings.recommendAcceptKey = .rightShift }
-    }
-
-    @objc private func selectAcceptKeyRightArrow(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.settings.recommendAcceptKey = .rightArrow }
-    }
-
-    @objc private func selectAcceptKeyEnter(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.settings.recommendAcceptKey = .enter }
-    }
-
-    @objc private func selectAcceptKeySemicolon(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.settings.recommendAcceptKey = .semicolon }
-    }
+    @objc private func selectFullPinyin(_ sender: Any?) { MainActor.assumeIsolated { IMRuntime.shared.engine.setScheme(.fullPinyin) } }
+    @objc private func selectXiaohe(_ sender: Any?) { MainActor.assumeIsolated { IMRuntime.shared.engine.setScheme(.xiaohe) } }
+    @objc private func toggleLLM(_ sender: Any?) { MainActor.assumeIsolated { IMRuntime.shared.engine.settings.enableLLMPrediction.toggle() } }
+    @objc private func toggleNextPredict(_ sender: Any?) { MainActor.assumeIsolated { IMRuntime.shared.engine.settings.enableNextInputPrediction.toggle() } }
+    @objc private func selectAcceptKeyTab(_ sender: Any?) { MainActor.assumeIsolated { IMRuntime.shared.engine.settings.recommendAcceptKey = .tab } }
+    @objc private func selectAcceptKeyRightCommand(_ sender: Any?) { MainActor.assumeIsolated { IMRuntime.shared.engine.settings.recommendAcceptKey = .rightCommand } }
+    @objc private func selectAcceptKeyLeftCommand(_ sender: Any?) { MainActor.assumeIsolated { IMRuntime.shared.engine.settings.recommendAcceptKey = .leftCommand } }
+    @objc private func selectAcceptKeyLeftControl(_ sender: Any?) { MainActor.assumeIsolated { IMRuntime.shared.engine.settings.recommendAcceptKey = .leftControl } }
+    @objc private func selectAcceptKeyRightOption(_ sender: Any?) { MainActor.assumeIsolated { IMRuntime.shared.engine.settings.recommendAcceptKey = .rightOption } }
+    @objc private func toggleAutoSpace(_ sender: Any?) { MainActor.assumeIsolated { IMRuntime.shared.engine.settings.autoSpaceBetweenZhAndEn.toggle() } }
+    @objc private func toggleStatusBar(_ sender: Any?) { MainActor.assumeIsolated { IMRuntime.shared.engine.settings.showFloatingStatusBar.toggle() } }
+    @objc private func toggleFrostedGlass(_ sender: Any?) { MainActor.assumeIsolated { IMRuntime.shared.engine.settings.useFrostedGlass.toggle() } }
+    @objc private func selectPositionSmartFollow(_ sender: Any?) { MainActor.assumeIsolated { IMRuntime.shared.engine.settings.candidatePositionMode = .smartFollowCaret } }
+    @objc private func selectPositionAvoidWindow(_ sender: Any?) { MainActor.assumeIsolated { IMRuntime.shared.engine.settings.candidatePositionMode = .avoidActiveWindow } }
+    @objc private func selectPositionBottomDocked(_ sender: Any?) { MainActor.assumeIsolated { IMRuntime.shared.engine.settings.candidatePositionMode = .bottomDocked } }
+    @objc private func clearContext(_ sender: Any?) { MainActor.assumeIsolated { IMRuntime.shared.engine.clearCurrentTaskContext() } }
 
     @objc private func toggleWindowContext(_ sender: Any?) {
         MainActor.assumeIsolated {
@@ -471,46 +430,12 @@ final class SmartPinyinController: IMKInputController {
         }
     }
 
-    @objc private func toggleAutoSpace(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.settings.autoSpaceBetweenZhAndEn.toggle() }
-    }
-
-    @objc private func toggleStatusBar(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.settings.showFloatingStatusBar.toggle() }
-    }
-
-    @objc private func toggleFrostedGlass(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.settings.useFrostedGlass.toggle() }
-    }
-
-    @objc private func selectPositionSmartFollow(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.settings.candidatePositionMode = .smartFollowCaret }
-    }
-
-    @objc private func selectPositionAvoidWindow(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.settings.candidatePositionMode = .avoidActiveWindow }
-    }
-
-    @objc private func selectPositionBottomDocked(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.settings.candidatePositionMode = .bottomDocked }
-    }
-
-    @objc private func clearContext(_ sender: Any?) {
-        MainActor.assumeIsolated { IMRuntime.shared.engine.clearCurrentTaskContext() }
+    @objc private func showTypingStats(_ sender: Any?) {
+        MainActor.assumeIsolated { IMRuntime.shared.showPreferences(tab: 1) }
     }
 
     override func showPreferences(_ sender: Any!) {
-        MainActor.assumeIsolated { IMRuntime.shared.showPreferences() }
-    }
-
-    private static func modifierFlag(forKeyCode keyCode: UInt16) -> NSEvent.ModifierFlags? {
-        switch Int(keyCode) {
-        case kVK_Shift, kVK_RightShift: return .shift
-        case kVK_Command, kVK_RightCommand: return .command
-        case kVK_Option, kVK_RightOption: return .option
-        case kVK_Control, kVK_RightControl: return .control
-        default: return nil
-        }
+        MainActor.assumeIsolated { IMRuntime.shared.showPreferences(tab: 0) }
     }
 
     private static func isCursorNavigationKey(keyCode: UInt16, mods: NSEvent.ModifierFlags) -> Bool {

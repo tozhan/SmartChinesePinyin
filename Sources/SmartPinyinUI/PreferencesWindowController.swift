@@ -7,14 +7,22 @@ import SmartPinyinCore
 final class PreferencesViewModel: ObservableObject {
     @Published var settings: SmartPinyinSettings
     @Published var snapshot: InputStateSnapshot
+    @Published var selectedTab: Int = 0
+    @Published var statsRefreshToken: UInt64 = 0
     @Published var userDBStats: LexiconStore.UserDBStats?
+    @Published var userWords: [LexiconStore.UserWordRecord] = []
     @Published var accessibilityAuthorized: Bool = WindowContextReader.isAccessibilityAuthorized()
 
     var onSettingsChanged: ((SmartPinyinSettings) -> Void)?
     var onRefreshLLMStatus: (() -> Void)?
     var onTrimLLMMemory: (() -> Void)?
     var onCompactUserDB: (() -> LexiconStore.UserDBStats)?
+    var onListUserWords: ((String) -> [LexiconStore.UserWordRecord])?
+    var onDeleteUserWord: ((String, String) -> LexiconStore.UserDBStats)?
+    var onPruneOneTimeWords: (() -> (Int, LexiconStore.UserDBStats))?
     var onRefreshAccessibility: (() -> Bool)?
+    var onLoadTypingStats: ((TypingStatsGranularity, Int) -> TypingStatsReport)?
+    var onClearTypingStats: (() -> Void)?
 
     init(settings: SmartPinyinSettings, snapshot: InputStateSnapshot) {
         self.settings = settings
@@ -48,8 +56,23 @@ public final class PreferencesWindowController {
     public var onCompactUserDB: (() -> LexiconStore.UserDBStats)? {
         didSet { viewModel.onCompactUserDB = onCompactUserDB }
     }
+    public var onListUserWords: ((String) -> [LexiconStore.UserWordRecord])? {
+        didSet { viewModel.onListUserWords = onListUserWords }
+    }
+    public var onDeleteUserWord: ((String, String) -> LexiconStore.UserDBStats)? {
+        didSet { viewModel.onDeleteUserWord = onDeleteUserWord }
+    }
+    public var onPruneOneTimeWords: (() -> (Int, LexiconStore.UserDBStats))? {
+        didSet { viewModel.onPruneOneTimeWords = onPruneOneTimeWords }
+    }
     public var onRefreshAccessibility: (() -> Bool)? {
         didSet { viewModel.onRefreshAccessibility = onRefreshAccessibility }
+    }
+    public var onLoadTypingStats: ((TypingStatsGranularity, Int) -> TypingStatsReport)? {
+        didSet { viewModel.onLoadTypingStats = onLoadTypingStats }
+    }
+    public var onClearTypingStats: (() -> Void)? {
+        didSet { viewModel.onClearTypingStats = onClearTypingStats }
     }
 
     public init(settings: SmartPinyinSettings, snapshot: InputStateSnapshot) {
@@ -74,9 +97,17 @@ public final class PreferencesWindowController {
         if let accessibilityAuthorized {
             viewModel.accessibilityAuthorized = accessibilityAuthorized
         }
+        if isVisible && viewModel.selectedTab == 1 {
+            viewModel.statsRefreshToken &+= 1
+        }
     }
 
-    public func show() {
+    public func show(tab: Int? = nil) {
+        if let tab {
+            viewModel.selectedTab = tab
+        }
+        // Always bump refresh token so reopening an already-mounted window reloads fresh SQLite stats immediately.
+        viewModel.statsRefreshToken &+= 1
         if let existing = window {
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -87,7 +118,7 @@ public final class PreferencesWindowController {
         let hosting = NSHostingController(rootView: rootView)
 
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 720, height: 560),
+            contentRect: NSRect(x: 0, y: 0, width: 740, height: 615),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
@@ -105,15 +136,18 @@ public final class PreferencesWindowController {
 
 private struct PreferencesRootView: View {
     @ObservedObject var vm: PreferencesViewModel
-    @State private var selectedTab: Int = 0
     @State private var isRecordingAcceptKey: Bool = false
     @State private var keyMonitor: Any? = nil
+    @State private var userWordQuery: String = ""
+    @State private var userWordBanner: String? = nil
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("", selection: $selectedTab) {
+            Picker("", selection: $vm.selectedTab) {
                 Text("偏好与防遮挡设置").tag(0)
-                Text("小鹤双拼键位图").tag(1)
+                Text("输入统计").tag(1)
+                Text("个人词库管理").tag(2)
+                Text("小鹤双拼键位图").tag(3)
             }
             .pickerStyle(.segmented)
             .padding(.horizontal, 20)
@@ -122,8 +156,20 @@ private struct PreferencesRootView: View {
 
             Divider()
 
-            if selectedTab == 0 {
+            if vm.selectedTab == 0 {
                 settingsForm
+            } else if vm.selectedTab == 1 {
+                TypingStatsView(
+                    refreshToken: vm.statsRefreshToken,
+                    onLoadReport: { gran, limit in
+                        vm.onLoadTypingStats?(gran, limit) ?? .empty
+                    },
+                    onClearAll: {
+                        vm.onClearTypingStats?()
+                    }
+                )
+            } else if vm.selectedTab == 2 {
+                userDictionaryView
             } else {
                 ScrollView {
                     XiaoheCheatSheetView()
@@ -131,7 +177,127 @@ private struct PreferencesRootView: View {
                 }
             }
         }
-        .frame(width: 720, height: 560)
+        .frame(width: 740, height: 615)
+        .onChange(of: vm.selectedTab) { _, newTab in
+            if newTab == 1 {
+                vm.statsRefreshToken &+= 1
+            } else if newTab == 2 {
+                reloadUserWords()
+            }
+        }
+    }
+
+    private func reloadUserWords() {
+        vm.userWords = vm.onListUserWords?(userWordQuery) ?? []
+    }
+
+    private var userDictionaryView: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 8) {
+                TextField("搜索已学词条或拼音...", text: $userWordQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .onChange(of: userWordQuery) { _, _ in
+                        reloadUserWords()
+                    }
+
+                Button("刷新") {
+                    reloadUserWords()
+                }
+                .controlSize(.small)
+
+                Button("清理仅用 1 次的词") {
+                    if let (removed, stats) = vm.onPruneOneTimeWords?() {
+                        vm.userDBStats = stats
+                        reloadUserWords()
+                        userWordBanner = removed > 0 ? "已清理 \(removed) 条仅用 1 次的词条" : "没有需要清理的仅用 1 次词条"
+                    }
+                }
+                .controlSize(.small)
+
+                Button("压缩数据库") {
+                    if let stats = vm.onCompactUserDB?() {
+                        vm.userDBStats = stats
+                        reloadUserWords()
+                        userWordBanner = "个人词库已完成压缩清理"
+                    }
+                }
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
+
+            HStack {
+                Text("提示：打字时在候选栏上「右键点击」任意候选词可直接删除；上屏后 8 秒内退格删除会自动撤回误学。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Spacer()
+                if let banner = userWordBanner {
+                    Text(banner)
+                        .font(.caption)
+                        .foregroundColor(.accentColor)
+                } else if let dbStats = vm.userDBStats {
+                    Text("共 \(dbStats.rowCount) 条")
+                        .font(.caption.monospaced())
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(.horizontal, 18)
+
+            Divider()
+
+            if vm.userWords.isEmpty {
+                Spacer()
+                Text(userWordQuery.isEmpty ? "个人词库暂无记录" : "未找到匹配的个人词条")
+                    .foregroundColor(.secondary)
+                Spacer()
+            } else {
+                List(vm.userWords) { rec in
+                    HStack(spacing: 10) {
+                        Text(rec.isEnglish ? "EN" : "中")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(rec.isEnglish ? .blue : .orange)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill((rec.isEnglish ? Color.blue : Color.orange).opacity(0.14)))
+
+                        Text(rec.word)
+                            .font(.system(size: 14, weight: .semibold))
+                            .frame(minWidth: 70, alignment: .leading)
+
+                        Text(rec.pinyin.replacingOccurrences(of: "'", with: " "))
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+
+                        Spacer()
+
+                        Text("用 \(rec.count) 次")
+                            .font(.caption.monospaced())
+                            .foregroundColor(.secondary)
+
+                        if rec.rejectCount > 0 {
+                            Text("撤回 \(rec.rejectCount)")
+                                .font(.caption2.monospaced())
+                                .foregroundColor(.orange)
+                        }
+
+                        Button(role: .destructive) {
+                            if let stats = vm.onDeleteUserWord?(rec.word, rec.pinyin) {
+                                vm.userDBStats = stats
+                            }
+                            reloadUserWords()
+                            userWordBanner = "已删除「\(rec.word)」"
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .help("从个人词库中删除「\(rec.word)」")
+                    }
+                    .padding(.vertical, 2)
+                }
+                .listStyle(.inset(alternatesRowBackgrounds: true))
+            }
+        }
     }
 
     private var settingsForm: some View {
@@ -364,6 +530,10 @@ private struct PreferencesRootView: View {
                         Text("\(dbStats.rowCount) / \(dbStats.maxEntries) 词 · \(sizeStr)")
                             .font(.caption.monospaced())
                             .foregroundColor(.secondary)
+                        Button("管理词条") {
+                            vm.selectedTab = 2
+                        }
+                        .controlSize(.mini)
                         Button("压缩清理") {
                             if let updated = vm.onCompactUserDB?() {
                                 vm.userDBStats = updated

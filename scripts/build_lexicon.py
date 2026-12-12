@@ -24,18 +24,11 @@ from typing import Dict, List, Set, Tuple
 import jieba
 from pypinyin import Style, lazy_pinyin, pinyin as pypinyin_full
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "llm_engine"))
+from pinyin_index import normalize_syllable  # noqa: E402
+
 CJK_RE = re.compile(r"^[\u4e00-\u9fff]+$")
 ASCII_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.\-+]*$")
-
-
-def normalize_syllable(raw: str) -> str:
-    s = raw.strip().lower().replace("ü", "v").replace("u:", "v")
-    if s == "lue":
-        return "lve"
-    if s == "nue":
-        return "nve"
-    s = re.sub(r"[^a-z]", "", s)
-    return s
 
 
 # High-frequency modern & everyday Chinese terms
@@ -48,6 +41,10 @@ MODERN_BOOST_WORDS: List[Tuple[str, str, int]] = [
     ("明天", "ming'tian", 850000),
     ("昨天", "zuo'tian", 780000),
     ("现在", "xian'zai", 910000),
+    ("现实", "xian'shi", 820000),
+    ("现实生活", "xian'shi'sheng'huo", 880000),
+    ("实际生活", "shi'ji'sheng'huo", 760000),
+    ("日常生活", "ri'chang'sheng'huo", 800000),
     ("可以", "ke'yi", 930000),
     ("什么", "shen'me", 920000),
     ("怎么", "zen'me", 880000),
@@ -591,10 +588,23 @@ def build_lexicon(output_path: Path, max_words: int = 120000) -> None:
         syls = py_key.split("'")
         add_entry(word, syls, freq)
 
-    # 2. Index ALL 6,763 GB2312 + common CJK single characters with calibrated primary & per-reading secondary freqs
-    print("[lexicon] Indexing ALL 6,763 GB2312 + common CJK single characters with calibrated readings ...")
+    # 2. Index GB2312 + FULL CJK Unified Ideographs (U+4E00–U+9FFF) + Extension A (U+3400–U+4DBF)
+    #    so rare/low-frequency characters remain typeable (previously ~9k Unified chars were missing).
+    print("[lexicon] Indexing GB2312 + full CJK Unified + Extension A single characters ...")
     gb_set = all_gb2312_chars()
-    all_chars: Set[str] = set(gb_set) | set(single_char_freqs.keys()) | set(compound_char_freqs.keys())
+    cjk_unified = {chr(cp) for cp in range(0x4E00, 0x9FFF + 1)}
+    cjk_ext_a = {chr(cp) for cp in range(0x3400, 0x4DBF + 1)}
+    all_chars: Set[str] = (
+        set(gb_set)
+        | set(single_char_freqs.keys())
+        | set(compound_char_freqs.keys())
+        | cjk_unified
+        | cjk_ext_a
+    )
+    print(
+        f"[lexicon] Character universe: {len(all_chars):,} "
+        f"(GB2312={len(gb_set):,}, Unified={len(cjk_unified):,}, ExtA={len(cjk_ext_a):,})"
+    )
 
     for ch in all_chars:
         is_gb = ch in gb_set
@@ -615,10 +625,22 @@ def build_lexicon(output_path: Path, max_words: int = 120000) -> None:
 
         if is_gb:
             base_freq = max(300, blended + 1500, PRIMARY_CHAR_BOOST.get(ch, 0))
+        elif ch in single_char_freqs or ch in compound_char_freqs:
+            # Jieba-known but non-GB: keep a modest modern frequency floor
+            base_freq = max(20, min(800, blended if blended > 0 else 40))
         else:
-            base_freq = max(5, min(250, int(blended * 0.05)))
+            # Rare Unicode-only glyphs: tiny tail frequency so they never crowd page 1-3
+            # but remain reachable by paging through the full homophone list.
+            base_freq = 3
 
         add_entry(ch, [primary], base_freq)
+
+        # High-frequency secondary readings that must stay on page 1 for everyday typing
+        # (adverbial 地/de, structural 的/di is rare so stays low).
+        SECONDARY_READING_BOOST: Dict[Tuple[str, str], int] = {
+            ("地", "de"): 235000,  # 慢慢地 / 高兴地 — extremely common particle reading
+            ("得", "dei"): 8000,   # 得dei (must) — less common than de but still modern
+        }
 
         for alt in modern_alts:
             na = normalize_syllable(alt)
@@ -630,6 +652,8 @@ def build_lexicon(output_path: Path, max_words: int = 120000) -> None:
                 else:
                     # Secondary reading barely appears in modern compounds (e.g. 说->shui, 和->huo, 大->dai)
                     alt_freq = min(4000, max(350, int(base_freq * 0.015)))
+                if (ch, na) in SECONDARY_READING_BOOST:
+                    alt_freq = max(alt_freq, SECONDARY_READING_BOOST[(ch, na)])
                 add_entry(ch, [na], alt_freq)
 
         # Keep remaining archaic/literary heteronyms at low tail frequency so they never crowd top pages

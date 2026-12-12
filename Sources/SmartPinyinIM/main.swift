@@ -19,6 +19,9 @@ final class IMRuntime {
     private var lastCaretBundleId: String = ""
     private var hasMarkedTextInClient: Bool = false
     private var lastMarkedTextSent: String = ""
+    /// Bumps whenever a commit/`insertText` is about to replace composition, cancelling any deferred
+    /// `setMarkedText("")` so WKWebView hosts (Youdao Dict) never see empty-mark-then-insert races.
+    private var markedClearGeneration: UInt64 = 0
     private var lastStatusBarSignature: String = ""
     private var globalModifierMonitor: Any?
     private var globalPendingModifierKeyCode: UInt16?
@@ -95,6 +98,7 @@ final class IMRuntime {
 
     func clearActiveClient() {
         stopCaretDriftWatcher()
+        markedClearGeneration &+= 1
         activeClient = nil
         hasMarkedTextInClient = false
         lastMarkedTextSent = ""
@@ -118,6 +122,7 @@ final class IMRuntime {
         stopCaretDriftWatcher()
         engine.resetImmediateAutoSpaceBoundary()
         if clearClientMarkedText, hasMarkedTextInClient, let client = activeClient {
+            markedClearGeneration &+= 1
             hasMarkedTextInClient = false
             lastMarkedTextSent = ""
             client.setMarkedText(
@@ -365,8 +370,11 @@ final class IMRuntime {
                               !self.statusBarPanel.containsScreenPoint(mouseLoc) else {
                             return
                         }
-                        // Clicking elsewhere may land on a blank line / new input box -> never auto-space stale context!
+                        // Clicking elsewhere may land on a blank line / new input box -> never auto-space stale context,
+                        // mark pending commits cursor-moved, and bypass AX throttle so next typing pulls fresh text!
+                        self.engine.noteHostCursorMoved()
                         self.engine.resetImmediateAutoSpaceBoundary()
+                        self.windowContextReader.invalidateThrottle()
                         let snap = self.engine.currentSnapshot
                         if snap.mode == .nextPredict || (!self.engine.isComposing && snap.llmStatus.isPredicting) {
                             self.dismissCandidatePanelForCursorDeparture(clearClientMarkedText: false)
@@ -418,8 +426,9 @@ final class IMRuntime {
                     self.globalPendingModifierKeyCode = nil
                     let now = ProcessInfo.processInfo.systemUptime
                     guard (now - self.lastHandledModifierAcceptUptime) > 0.08 else { return }
+                    let curMode = self.engine.currentSnapshot.mode
                     guard let client = self.activeClient,
-                          self.engine.currentSnapshot.mode == .nextPredict else { return }
+                          (curMode == .nextPredict || curMode == .composing) else { return }
                     self.lastHandledModifierAcceptUptime = now
                     let action = self.engine.handle(.acceptRecommend)
                     self.apply(action: action, to: client)
@@ -430,7 +439,7 @@ final class IMRuntime {
         }
     }
 
-    private static func modifierFlag(forKeyCode keyCode: UInt16) -> NSEvent.ModifierFlags? {
+    static func modifierFlag(forKeyCode keyCode: UInt16) -> NSEvent.ModifierFlags? {
         switch Int(keyCode) {
         case kVK_Shift, kVK_RightShift: return .shift
         case kVK_Command, kVK_RightCommand: return .command
@@ -474,6 +483,20 @@ final class IMRuntime {
             guard let self else { return }
             let action = self.engine.selectCandidateOnCurrentPage(pageOffset: offset)
             self.apply(action: action, to: self.activeClient)
+        }
+        candidatePanel.viewModel.onDeletePageOffset = { [weak self] offset in
+            guard let self else { return }
+            if let deleted = self.engine.deleteCandidateOnCurrentPage(pageOffset: offset) {
+                self.candidatePanel.showFeedback("已删除「\(deleted)」")
+                if self.preferencesWindow.isVisible {
+                    self.preferencesWindow.sync(
+                        settings: self.engine.settings,
+                        snapshot: self.engine.currentSnapshot,
+                        userDBStats: self.engine.lexicon.userDBStats(),
+                        accessibilityAuthorized: WindowContextReader.isAccessibilityAuthorized()
+                    )
+                }
+            }
         }
         candidatePanel.viewModel.onPreviousPage = { [weak self] in
             self?.engine.previousPage()
@@ -532,13 +555,39 @@ final class IMRuntime {
             }
             return self.engine.lexicon.compactUserDB()
         }
+        preferencesWindow.onListUserWords = { [weak self] query in
+            self?.engine.lexicon.listUserWords(search: query, limit: 250) ?? []
+        }
+        preferencesWindow.onDeleteUserWord = { [weak self] word, pinyin in
+            guard let self else {
+                return LexiconStore.UserDBStats(rowCount: 0, maxEntries: 20_000, dbFileBytes: 0, walFileBytes: 0, maxBytes: 20 * 1024 * 1024)
+            }
+            self.engine.lexicon.deleteUserWord(word: word, pinyin: pinyin)
+            return self.engine.lexicon.userDBStats()
+        }
+        preferencesWindow.onPruneOneTimeWords = { [weak self] in
+            guard let self else {
+                let empty = LexiconStore.UserDBStats(rowCount: 0, maxEntries: 20_000, dbFileBytes: 0, walFileBytes: 0, maxBytes: 20 * 1024 * 1024)
+                return (0, empty)
+            }
+            let removed = self.engine.lexicon.pruneLowFrequencyUserWords(maxCount: 1)
+            return (removed, self.engine.lexicon.userDBStats())
+        }
         preferencesWindow.onRefreshAccessibility = { [weak self] in
             self?.ensureEventTapReady()
             return WindowContextReader.isAccessibilityAuthorized()
         }
+        preferencesWindow.onLoadTypingStats = { [weak self] granularity, limit in
+            guard let self else { return .empty }
+            self.engine.flushEnglishModeWordIfNeeded()
+            return self.engine.typingStats.report(granularity: granularity, limit: limit)
+        }
+        preferencesWindow.onClearTypingStats = { [weak self] in
+            self?.engine.typingStats.clearAll()
+        }
     }
 
-    func showPreferences() {
+    func showPreferences(tab: Int? = nil) {
         dismissCandidatePanelForCursorDeparture(clearClientMarkedText: engine.isComposing)
         preferencesWindow.sync(
             settings: engine.settings,
@@ -546,7 +595,7 @@ final class IMRuntime {
             userDBStats: engine.lexicon.userDBStats(),
             accessibilityAuthorized: WindowContextReader.isAccessibilityAuthorized()
         )
-        preferencesWindow.show()
+        preferencesWindow.show(tab: tab)
     }
 
     /// Asynchronously inspect the active window & chat area via macOS Accessibility (off main thread,
@@ -598,12 +647,23 @@ final class IMRuntime {
     func apply(action: KeyAction, to client: (any IMKTextInput & NSObjectProtocol)?) {
         switch action {
         case .commit(let text):
+            // Cancel any deferred empty-mark clear from `syncMarkedTextAndPanels` (same event turn).
+            // Compliant clients replace the active marked range via `insertText`; sending
+            // `setMarkedText("")` *before* insert makes Youdao Dict's WKWebView cancel composition
+            // and drop the subsequent insertion.
+            markedClearGeneration &+= 1
+            let replacement: NSRange
+            if let client, hasMarkedTextInClient {
+                let marked = client.markedRange()
+                replacement = (marked.location != NSNotFound && marked.length > 0)
+                    ? marked
+                    : NSRange(location: NSNotFound, length: NSNotFound)
+            } else {
+                replacement = NSRange(location: NSNotFound, length: NSNotFound)
+            }
             hasMarkedTextInClient = false
             lastMarkedTextSent = ""
-            client?.insertText(
-                text,
-                replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
-            )
+            client?.insertText(text, replacementRange: replacement)
         case .handled, .passThrough:
             break
         }
@@ -616,6 +676,7 @@ final class IMRuntime {
                 let marked = snapshot.preeditDisplay
                 // Skip redundant cross-process setMarkedText IPC when preedit text didn't change (e.g. LLM rerank callback!)
                 if !hasMarkedTextInClient || marked != lastMarkedTextSent {
+                    markedClearGeneration &+= 1
                     let attrs: [NSAttributedString.Key: Any] = [
                         .underlineStyle: NSUnderlineStyle.single.rawValue,
                         .markedClauseSegment: 0
@@ -630,13 +691,26 @@ final class IMRuntime {
                     lastMarkedTextSent = marked
                 }
             } else if hasMarkedTextInClient {
-                hasMarkedTextInClient = false
-                lastMarkedTextSent = ""
-                client.setMarkedText(
-                    "",
-                    selectionRange: NSRange(location: 0, length: 0),
-                    replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
-                )
+                // Defer empty-mark clear to the next main-queue turn. `finalizeCommit` → `emitState`
+                // runs *before* the controller's `.commit` → `insertText`. Synchronous
+                // `setMarkedText("")` here races WKWebView (Youdao) into cancelling composition.
+                // If `apply(.commit)` runs in this same turn it bumps `markedClearGeneration` and
+                // this deferred clear becomes a no-op; Escape / click-away still clear on the next turn.
+                let clearGen = markedClearGeneration &+ 1
+                markedClearGeneration = clearGen
+                DispatchQueue.main.async { [weak self] in
+                    guard let self,
+                          self.markedClearGeneration == clearGen,
+                          self.hasMarkedTextInClient,
+                          let liveClient = self.activeClient else { return }
+                    self.hasMarkedTextInClient = false
+                    self.lastMarkedTextSent = ""
+                    liveClient.setMarkedText(
+                        "",
+                        selectionRange: NSRange(location: 0, length: 0),
+                        replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+                    )
+                }
             }
 
             if snapshot.mode == .hidden || snapshot.candidates.isEmpty {
