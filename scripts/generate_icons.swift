@@ -5,10 +5,11 @@ import CoreText
 import Foundation
 
 /// Generates Apple-compliant macOS Input Method menu-bar icons & App `.icns`:
-/// 1. `<outDir>/SmartPinyinIcon.tiff`  (16x16 @ 72dpi + 32x32 @ 144dpi HiDPI LZW sRGB template TIFF via `tiffutil`)
-/// 2. `<outDir>/SmartPinyinIcon@2x.pdf` (crisp vector template PDF for macOS TIS menu bar)
-/// 3. `<outDir>/SmartPinyin.icns`       (full multi-resolution color app icon via `iconutil`)
-/// 4. Optional preview image if `--preview <path>` is passed.
+/// 1. `<outDir>/SmartPinyinIcon.tiff`     + `SmartPinyinIcon@2x.pdf`   (Input method brand icon: filled keycap "智" + AI sparkle)
+/// 2. `<outDir>/SmartPinyinZhIcon.tiff`                                (Status bar Chinese mode: filled keycap "中")
+/// 3. `<outDir>/SmartPinyinEnIcon.tiff`   + `SmartPinyinEnIcon@2x.pdf` (Status bar English mode: outlined keycap "En")
+/// 4. `<outDir>/SmartPinyin.icns`         (full multi-resolution color app icon)
+/// 5. Optional preview image if `--preview <path>` is passed.
 
 let args = CommandLine.arguments
 guard args.count >= 2 else {
@@ -43,9 +44,17 @@ func addSparklePath(to ctx: CGContext, cx: CGFloat, cy: CGFloat, r: CGFloat, ir:
     ctx.addPath(p)
 }
 
-/// Draw the monochrome template Menu Bar icon using pure even-odd vector paths (zero blend-mode issues in PDF/TIFF).
-/// Design: Apple-native macOS input-source rounded keycap with crisp knocked-out "智" + top-right AI sparkle.
-func drawMenuBarTemplateIcon(in ctx: CGContext, size: CGFloat) {
+/// Draw a monochrome template rounded keycap Menu Bar icon with a knocked-out CJK glyph
+/// and optional top-right AI sparkle using pure even-odd vector paths.
+func drawCJKMenuBarTemplateIcon(
+    in ctx: CGContext,
+    size: CGFloat,
+    character: String,
+    fontSize: CGFloat,
+    offsetX: CGFloat,
+    offsetY: CGFloat,
+    includeSparkle: Bool
+) {
     ctx.saveGState()
     ctx.setShouldAntialias(true)
     ctx.setAllowsAntialiasing(true)
@@ -56,33 +65,111 @@ func drawMenuBarTemplateIcon(in ctx: CGContext, size: CGFloat) {
     let cornerRadius = 3.2 * scale
     let rect = CGRect(x: pad, y: pad, width: boxSize, height: boxSize)
 
-    // Build a single compound vector path (outer rounded keycap + inner "智" glyph outlines + sparkle cutout)
     let compound = CGMutablePath()
     compound.addRoundedRect(in: rect, cornerWidth: cornerRadius, cornerHeight: cornerRadius)
 
-    let font = CTFontCreateWithName("PingFangSC-Semibold" as CFString, 9.8 * scale, nil)
-    var unichar = ("智" as NSString).character(at: 0)
+    let font = CTFontCreateWithName("PingFangSC-Semibold" as CFString, fontSize * scale, nil)
+    var unichar = (character as NSString).character(at: 0)
     var glyph: CGGlyph = 0
     if CTFontGetGlyphsForCharacters(font, &unichar, &glyph, 1),
        let glyphPath = CTFontCreatePathForGlyph(font, glyph, nil) {
         let bounds = glyphPath.boundingBoxOfPath
-        let dx = (size - bounds.width) / 2.0 - bounds.origin.x - 0.55 * scale
-        let dy = (size - bounds.height) / 2.0 - bounds.origin.y - 0.30 * scale
+        let dx = (size - bounds.width) / 2.0 - bounds.origin.x + offsetX * scale
+        let dy = (size - bounds.height) / 2.0 - bounds.origin.y + offsetY * scale
         let transform = CGAffineTransform(translationX: dx, y: dy)
         compound.addPath(glyphPath, transform: transform)
     }
 
-    appendSparkle(
-        to: compound,
-        cx: size - 3.30 * scale,
-        cy: size - 3.25 * scale,
-        r: 2.05 * scale,
-        ir: 0.42 * scale
-    )
+    if includeSparkle {
+        appendSparkle(
+            to: compound,
+            cx: size - 3.30 * scale,
+            cy: size - 3.25 * scale,
+            r: 2.05 * scale,
+            ir: 0.42 * scale
+        )
+    }
 
     ctx.addPath(compound)
     ctx.setFillColor(CGColor(colorSpace: srgb, components: [0, 0, 0, 1])!)
     ctx.fillPath(using: .evenOdd)
+    ctx.restoreGState()
+}
+
+/// Brand icon for the unified SmartChinesePinyin macOS input method ("智" + AI sparkle).
+func drawMenuBarTemplateIcon(in ctx: CGContext, size: CGFloat) {
+    drawCJKMenuBarTemplateIcon(
+        in: ctx,
+        size: size,
+        character: "智",
+        fontSize: 9.4,
+        offsetX: -0.45,
+        offsetY: -0.15,
+        includeSparkle: true
+    )
+}
+
+/// Live menu-bar status item icon for Chinese mode (solid rounded keycap "中").
+func drawChineseModeMenuBarTemplateIcon(in ctx: CGContext, size: CGFloat) {
+    drawCJKMenuBarTemplateIcon(
+        in: ctx,
+        size: size,
+        character: "中",
+        fontSize: 10.0,
+        offsetX: 0.0,
+        offsetY: -0.10,
+        includeSparkle: false
+    )
+}
+
+/// Draw the monochrome template Menu Bar icon for English mode.
+/// Design: Hollow outlined rounded keycap with crisp bold "En" inside — unmistakable contrast vs solid "中" keycap.
+func drawEnglishMenuBarTemplateIcon(in ctx: CGContext, size: CGFloat) {
+    ctx.saveGState()
+    ctx.setShouldAntialias(true)
+    ctx.setAllowsAntialiasing(true)
+
+    let scale = size / 16.0
+    let pad = 1.0 * scale
+    let boxSize = size - pad * 2.0
+    let strokeW = 1.25 * scale
+    let outerRect = CGRect(x: pad, y: pad, width: boxSize, height: boxSize)
+    let innerRect = outerRect.insetBy(dx: strokeW, dy: strokeW)
+
+    // 1. Hollow rounded keycap border via even-odd fill (zero stroke-clipping variance between PDF and TIFF)
+    let framePath = CGMutablePath()
+    framePath.addRoundedRect(in: outerRect, cornerWidth: 3.2 * scale, cornerHeight: 3.2 * scale)
+    framePath.addRoundedRect(in: innerRect, cornerWidth: 2.0 * scale, cornerHeight: 2.0 * scale)
+    ctx.addPath(framePath)
+    ctx.setFillColor(CGColor(colorSpace: srgb, components: [0, 0, 0, 1])!)
+    ctx.fillPath(using: .evenOdd)
+
+    // 2. Crisp "En" glyph outlines centered inside the hollow keycap
+    let font = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, 7.6 * scale, nil)
+    let chars: [UniChar] = Array("En".utf16)
+    var glyphs = [CGGlyph](repeating: 0, count: chars.count)
+    var advances = [CGSize](repeating: .zero, count: chars.count)
+    if CTFontGetGlyphsForCharacters(font, chars, &glyphs, chars.count) {
+        CTFontGetAdvancesForGlyphs(font, .horizontal, glyphs, &advances, glyphs.count)
+        let textPath = CGMutablePath()
+        var penX: CGFloat = 0
+        for i in 0..<glyphs.count {
+            if let gp = CTFontCreatePathForGlyph(font, glyphs[i], nil) {
+                textPath.addPath(gp, transform: CGAffineTransform(translationX: penX, y: 0))
+            }
+            penX += advances[i].width - (i == 0 ? 0.35 * scale : 0)
+        }
+        let bounds = textPath.boundingBoxOfPath
+        let dx = (size - bounds.width) / 2.0 - bounds.origin.x
+        let dy = (size - bounds.height) / 2.0 - bounds.origin.y
+        var xform = CGAffineTransform(translationX: dx, y: dy)
+        if let centered = textPath.copy(using: &xform) {
+            ctx.addPath(centered)
+            ctx.setFillColor(CGColor(colorSpace: srgb, components: [0, 0, 0, 1])!)
+            ctx.fillPath()
+        }
+    }
+
     ctx.restoreGState()
 }
 
@@ -236,6 +323,24 @@ try renderPNG(width: 32, height: 32, dpi: 144, to: icon2x) { drawMenuBarTemplate
 let tiffOut = outDir.appendingPathComponent("SmartPinyinIcon.tiff")
 try runTool("/usr/bin/tiffutil", ["-cathidpicheck", icon1x.path, icon2x.path, "-out", tiffOut.path])
 
+// 1a. Generate Chinese mode HiDPI template TIFF (`SmartPinyinZhIcon.tiff`) for live NSStatusItem
+let zhIcon1x = tmpDir.appendingPathComponent("SmartPinyinZhIcon.png")
+let zhIcon2x = tmpDir.appendingPathComponent("SmartPinyinZhIcon@2x.png")
+try renderPNG(width: 16, height: 16, dpi: 72, to: zhIcon1x) { drawChineseModeMenuBarTemplateIcon(in: $0, size: 16) }
+try renderPNG(width: 32, height: 32, dpi: 144, to: zhIcon2x) { drawChineseModeMenuBarTemplateIcon(in: $0, size: 32) }
+
+let zhTiffOut = outDir.appendingPathComponent("SmartPinyinZhIcon.tiff")
+try runTool("/usr/bin/tiffutil", ["-cathidpicheck", zhIcon1x.path, zhIcon2x.path, "-out", zhTiffOut.path])
+
+// 1b. Generate English mode HiDPI template TIFF (`SmartPinyinEnIcon.tiff`)
+let enIcon1x = tmpDir.appendingPathComponent("SmartPinyinEnIcon.png")
+let enIcon2x = tmpDir.appendingPathComponent("SmartPinyinEnIcon@2x.png")
+try renderPNG(width: 16, height: 16, dpi: 72, to: enIcon1x) { drawEnglishMenuBarTemplateIcon(in: $0, size: 16) }
+try renderPNG(width: 32, height: 32, dpi: 144, to: enIcon2x) { drawEnglishMenuBarTemplateIcon(in: $0, size: 32) }
+
+let enTiffOut = outDir.appendingPathComponent("SmartPinyinEnIcon.tiff")
+try runTool("/usr/bin/tiffutil", ["-cathidpicheck", enIcon1x.path, enIcon2x.path, "-out", enTiffOut.path])
+
 // 2. Generate crisp vector PDF (`SmartPinyinIcon@2x.pdf`, 18x18pt template canvas)
 let pdfOut = outDir.appendingPathComponent("SmartPinyinIcon@2x.pdf")
 var mediaBox = CGRect(x: 0, y: 0, width: 18, height: 18)
@@ -247,6 +352,16 @@ if let pdfCtx = CGContext(pdfOut as CFURL, mediaBox: &mediaBox, nil) {
     pdfCtx.closePDF()
 }
 
+// 2b. Generate crisp vector PDF for English mode (`SmartPinyinEnIcon@2x.pdf`, 18x18pt template canvas)
+let enPdfOut = outDir.appendingPathComponent("SmartPinyinEnIcon@2x.pdf")
+var enMediaBox = CGRect(x: 0, y: 0, width: 18, height: 18)
+if let pdfCtx = CGContext(enPdfOut as CFURL, mediaBox: &enMediaBox, nil) {
+    pdfCtx.beginPDFPage(nil)
+    pdfCtx.translateBy(x: 1, y: 1)
+    drawEnglishMenuBarTemplateIcon(in: pdfCtx, size: 16)
+    pdfCtx.endPDFPage()
+    pdfCtx.closePDF()
+}
 // 3. Generate full macOS `.icns` app icon (`SmartPinyin.icns`) directly from PNG chunks
 let icnsChunks: [(tag: String, px: Int)] = [
     ("icp4", 16),
@@ -336,4 +451,4 @@ if let previewPath {
     }
 }
 
-print("✅ Generated icons in \(outDir.path): SmartPinyinIcon.tiff, SmartPinyinIcon@2x.pdf, SmartPinyin.icns")
+print("✅ Generated icons in \(outDir.path): SmartPinyinIcon.tiff, SmartPinyinZhIcon.tiff, SmartPinyinEnIcon.tiff, SmartPinyinIcon@2x.pdf, SmartPinyinEnIcon@2x.pdf, SmartPinyin.icns")

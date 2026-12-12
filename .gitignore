@@ -26,6 +26,7 @@ __pycache__/
 
 # Generated offline lexicon & runtime caches / sockets / logs
 data/lexicon.sqlite
+data/rime_ice/
 data/token_pinyin_cache_*.json
 *.sqlite
 *.sqlite-shm

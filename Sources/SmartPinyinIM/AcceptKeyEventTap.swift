@@ -27,6 +27,7 @@ final class AcceptKeyEventTap: @unchecked Sendable {
         var acceptKeyCode: UInt16? = UInt16(kVK_Tab)
         var acceptKeyIsModifier: Bool = false
         var swallowedKeyDownCode: UInt16? = nil
+        var lastHardwareKeyDownUptime: TimeInterval = 0
     }
 
     private let lock = NSLock()
@@ -41,6 +42,22 @@ final class AcceptKeyEventTap: @unchecked Sendable {
 
     deinit {
         stop()
+    }
+
+    var isInstalled: Bool {
+        lock.lock()
+        let installed = (eventTap != nil)
+        lock.unlock()
+        return installed
+    }
+
+    /// Monotonic uptime (`ProcessInfo.processInfo.systemUptime`) of the most recent hardware `.keyDown`
+    /// observed at the session event tap (including Shift+A, Shift+Arrow, Cmd+Shift+..., etc.).
+    var lastHardwareKeyDownUptime: TimeInterval {
+        lock.lock()
+        let ts = state.lastHardwareKeyDownUptime
+        lock.unlock()
+        return ts
     }
 
     /// Update the live filter state whenever `InputEngine` state or settings change.
@@ -158,6 +175,13 @@ final class AcceptKeyEventTap: @unchecked Sendable {
         guard type == .keyDown else {
             return Unmanaged.passUnretained(event)
         }
+
+        // Record every hardware keyDown synchronously (even modified keys like Shift+A / Shift+Arrow)
+        // so standalone modifier tap detection can never misfire on capitalization or selection!
+        let keyDownUptime = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        state.lastHardwareKeyDownUptime = keyDownUptime
+        lock.unlock()
 
         // Never intercept modified shortcuts (Cmd+Tab, Shift+Tab, Cmd+Enter, Ctrl+Enter, Option+Tab, etc.)
         let primaryModMask: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]

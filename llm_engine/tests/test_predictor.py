@@ -394,3 +394,64 @@ def test_bilingual_english_inference_and_context_disambiguation(predictor: MLXPi
     top_des_upper = [c["text"] for c in r_des_upper["candidates"]]
     print("[english_mode De with DES in context]:", top_des_upper)
     assert top_des_upper[0] == "DES", f"Expected DES #1 when explicitly typing uppercase De, got {top_des_upper}"
+
+
+def test_english_continuous_next_word_prediction_with_trailing_space(predictor: MLXPinyinPredictor) -> None:
+    # 1. Trailing space after "I want " must NOT break BPE 'Ġ'-token prediction; should recommend "to" in lowercase!
+    r1 = predictor.predict_next(
+        task_id="task_en_chain",
+        context="I want ",
+        max_results=6,
+        english_mode=True,
+    )
+    preds1 = [p["text"] for p in r1["predictions"]]
+    print("\n[english next after 'I want ']:", preds1, f"({r1['latency_ms']}ms)")
+    assert len(preds1) >= 3, f"Expected English next-word predictions after 'I want ', got {preds1}"
+    assert "to" in preds1[:3], f"Expected natural connector 'to' in top-3 after 'I want ', got {preds1}"
+    assert all(p == p.lower() or p == "I" for p in preds1[:3]), f"Mid-sentence English recs should stay lowercase: {preds1}"
+
+    # 2. Chaining the next word ("I want to ") must hit incremental KV cache and keep recommending naturally!
+    r2 = predictor.predict_next(
+        task_id="task_en_chain",
+        context="I want to ",
+        max_results=6,
+        english_mode=True,
+    )
+    preds2 = [p["text"] for p in r2["predictions"]]
+    print("[english next after 'I want to ']:", preds2, f"({r2['latency_ms']}ms, hit={r2['kv_cache_hit']})")
+    assert r2["kv_cache_hit"] is True
+    assert len(preds2) >= 3
+
+    # 3. Default all next-word recommendations to lowercase (unless user explicitly types uppercase)
+    r3 = predictor.predict_next(
+        task_id="task_en_chain_cap",
+        context="It works well. ",
+        max_results=6,
+        english_mode=True,
+    )
+    preds3 = [p["text"] for p in r3["predictions"]]
+    print("[english next after 'It works well. ']:", preds3)
+    assert len(preds3) >= 2
+    assert all(p == p.lower() for p in preds3), f"Expected all lowercase English recs by default, got {preds3}"
+
+    # 4. Exact complete typed word (`be`) MUST stay #1 ahead of longer prefix completions (`before`, `because`)!
+    r_be = predictor.predict_pinyin(
+        task_id="task_en_be",
+        context="I want to ",
+        scheme="xiaohe",
+        raw_input="be",
+        segmentations=[],
+        is_complete_flags=[],
+        base_candidates=[
+            {"text": "be", "pinyin": "be", "score": 12.0, "consumed_syllables": 1},
+            {"text": "before", "pinyin": "before", "score": 9.5, "consumed_syllables": 1},
+            {"text": "because", "pinyin": "because", "score": 9.4, "consumed_syllables": 1},
+            {"text": "best", "pinyin": "best", "score": 9.8, "consumed_syllables": 1},
+        ],
+        max_results=6,
+        english_mode=True,
+        prefer_english=True,
+    )
+    be_cands = [c["text"] for c in r_be["candidates"]]
+    print("[english_mode raw='be']:", be_cands)
+    assert be_cands[0] == "be", f"Expected exact complete word 'be' at #1, got {be_cands}"

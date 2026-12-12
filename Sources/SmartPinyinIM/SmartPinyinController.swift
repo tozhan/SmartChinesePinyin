@@ -7,10 +7,6 @@ import SmartPinyinUI
 /// macOS `IMKInputController` bridging system-wide keyboard events into `SmartPinyinCore.InputEngine`.
 @objc(SmartPinyinController)
 final class SmartPinyinController: IMKInputController {
-    /// Tracks a modifier key pressed alone (without any other key) so we can detect clean standalone taps
-    /// for Shift (中/En toggle) and custom modifier accept keys (e.g. Right ⌘, Left ⌘, Right ⌥, Right ⇧).
-    private var pendingModifierTapKeyCode: UInt16? = nil
-
     override func recognizedEvents(_ sender: Any!) -> Int {
         let mask: NSEvent.EventTypeMask = [.keyDown, .flagsChanged]
         return Int(mask.rawValue)
@@ -34,6 +30,7 @@ final class SmartPinyinController: IMKInputController {
                 }
                 runtime.activeClient = textClient
                 runtime.ensureEventTapReady()
+                runtime.refreshMenuBarModeIndicatorVisibility(forceVisible: true)
                 let bundleId = textClient.bundleIdentifier() ?? "unknown.app"
                 NSLog("[SmartPinyinIM] activateServer client=%@", bundleId)
                 runtime.resetCaretCache(for: bundleId)
@@ -66,6 +63,9 @@ final class SmartPinyinController: IMKInputController {
             runtime.candidatePanel.hide()
             runtime.statusBarPanel.hide()
             runtime.clearActiveClient()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                IMRuntime.shared.refreshMenuBarModeIndicatorVisibility()
+            }
         }
         super.deactivateServer(sender)
     }
@@ -101,6 +101,9 @@ final class SmartPinyinController: IMKInputController {
         guard let aSelector else { return false }
         return MainActor.assumeIsolated {
             let runtime = IMRuntime.shared
+            // Any host command selector (e.g. Shift+Arrow `moveLeftAndModifySelection:`, Shift+Home/End)
+            // disqualifies an in-progress standalone Shift/modifier tap!
+            runtime.noteModifierDisqualifyingActivity()
             let textClient = (sender as? (any IMKTextInput & NSObjectProtocol)) ?? runtime.activeClient
             let snap = runtime.engine.currentSnapshot
             let settings = runtime.engine.settings
@@ -177,50 +180,25 @@ final class SmartPinyinController: IMKInputController {
 
             // 1. Standalone modifier tap handling:
             //    - Accepts AI auto-recommendation when configured to a modifier key (e.g. Right ⌘ / Right ⌥ / Right ⇧)
-            //    - Toggles Chinese / English mode on standalone Shift tap (classic Sogou behavior)
+            //    - Toggles Chinese / English mode on double-tap Command (⌘ ⌘)
             if event.type == .flagsChanged {
-                // Only inspect primary modifiers so Caps Lock / Fn / NumPad flags never break tap detection
-                let primaryMask: NSEvent.ModifierFlags = [.shift, .control, .option, .command]
-                let mods = event.modifierFlags.intersection(primaryMask)
-                let code = event.keyCode
-                let expectedFlag = IMRuntime.modifierFlag(forKeyCode: code)
-
-                if let flag = expectedFlag {
-                    if mods == flag {
-                        // Modifier pressed down cleanly with no other primary modifiers active
-                        pendingModifierTapKeyCode = code
-                    } else if mods.isEmpty && pendingModifierTapKeyCode == code {
-                        // Standalone modifier tap released cleanly!
-                        pendingModifierTapKeyCode = nil
-                        let settings = runtime.engine.settings
-                        let curMode = runtime.engine.currentSnapshot.mode
-                        if settings.effectiveAcceptKeyIsModifier,
-                           settings.effectiveAcceptKeyCode == code,
-                           (curMode == .nextPredict || curMode == .composing) {
-                            runtime.markModifierAcceptHandled()
-                            let action = runtime.engine.handle(.acceptRecommend)
-                            runtime.apply(action: action, to: textClient)
-                            return true
-                        }
-                        if code == UInt16(kVK_Shift) || code == UInt16(kVK_RightShift) {
-                            let action = runtime.engine.handle(.shiftTap)
-                            runtime.apply(action: action, to: textClient)
-                            return true
-                        }
-                    } else {
-                        pendingModifierTapKeyCode = nil
-                    }
-                } else {
-                    pendingModifierTapKeyCode = nil
-                }
-                return false
+                return runtime.handleFlagsChanged(
+                    keyCode: event.keyCode,
+                    modifierFlags: event.modifierFlags,
+                    eventTimestamp: event.timestamp,
+                    client: textClient
+                )
             }
 
             guard event.type == .keyDown else { return false }
-            // Any regular keyDown cancels any pending modifier-only tap (so Right ⌘+C / ⌘+V work normally!)
-            pendingModifierTapKeyCode = nil
-
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if !mods.contains(.command), !mods.contains(.control), !mods.contains(.option),
+               !Self.isCursorNavigationKey(keyCode: event.keyCode, mods: mods),
+               Int(event.keyCode) != kVK_Escape, Int(event.keyCode) != kVK_Delete {
+                runtime.flushPendingModifierAcceptIfNeeded(client: textClient)
+            }
+            // Any regular keyDown cancels any pending modifier-only tap (so Shift+A, Shift+Arrow, Right ⌘+C/V work cleanly!)
+            runtime.noteModifierDisqualifyingActivity(eventTimestamp: event.timestamp)
 
             // Quick hotkeys: Ctrl+Shift+S toggles Full Pinyin / Xiaohe;
             // Ctrl+Shift+P cycles anti-occlusion position mode; Ctrl+Shift+K clears task context

@@ -4,14 +4,143 @@ import InputMethodKit
 import SmartPinyinCore
 import SmartPinyinUI
 
+/// Native macOS top menu-bar mode indicator (`中` / `En`) shown ONLY while SmartChinesePinyin is active.
+/// Keeps SmartChinesePinyin merged as a single system input method (same architecture as Sogou for macOS)
+/// while providing instant, app-independent Chinese/English mode feedback in the MacBook menu bar.
+@MainActor
+final class MenuBarModeIndicator: NSObject {
+    private var statusItem: NSStatusItem?
+    private let zhIcon: NSImage?
+    private let enIcon: NSImage?
+    private var isVisible: Bool = false
+    private var isChineseMode: Bool = true
+
+    var onToggleChineseMode: (() -> Void)?
+    var onSelectScheme: ((PinyinScheme) -> Void)?
+    var onShowPreferences: (() -> Void)?
+    var currentSchemeProvider: (() -> PinyinScheme)?
+
+    override init() {
+        self.zhIcon = Self.loadTemplateIcon(named: "SmartPinyinZhIcon")
+        self.enIcon = Self.loadTemplateIcon(named: "SmartPinyinEnIcon")
+        super.init()
+    }
+
+    private static func loadTemplateIcon(named name: String) -> NSImage? {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "tiff"),
+              let img = NSImage(contentsOf: url) else {
+            return nil
+        }
+        img.size = NSSize(width: 18, height: 18)
+        img.isTemplate = true
+        return img
+    }
+
+    private func ensureStatusItem() -> NSStatusItem {
+        if let existing = statusItem {
+            return existing
+        }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = item.button {
+            button.target = self
+            button.action = #selector(handleButtonClick(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+        statusItem = item
+        applyVisuals(to: item)
+        return item
+    }
+
+    func setVisible(_ visible: Bool) {
+        isVisible = visible
+        if visible {
+            let item = ensureStatusItem()
+            item.isVisible = true
+            applyVisuals(to: item)
+        } else {
+            statusItem?.isVisible = false
+        }
+    }
+
+    func update(isChineseMode: Bool) {
+        self.isChineseMode = isChineseMode
+        guard isVisible, let item = statusItem else { return }
+        applyVisuals(to: item)
+    }
+
+    private func applyVisuals(to item: NSStatusItem) {
+        guard let button = item.button else { return }
+        let icon = isChineseMode ? zhIcon : enIcon
+        if let icon {
+            button.image = icon
+            button.title = ""
+            button.imagePosition = .imageOnly
+        } else {
+            button.image = nil
+            button.title = isChineseMode ? "中" : "En"
+        }
+        button.toolTip = isChineseMode
+            ? "SmartChinesePinyin · 中文模式（单击或双击 ⌘ 切换英文）"
+            : "SmartChinesePinyin · 英文模式（单击或双击 ⌘ 切换中文）"
+    }
+
+    @objc private func handleButtonClick(_ sender: Any?) {
+        guard let event = NSApp.currentEvent else {
+            onToggleChineseMode?()
+            return
+        }
+        let isContextMenu = event.type == .rightMouseUp || event.modifierFlags.contains(.control)
+        if isContextMenu, let button = statusItem?.button {
+            let menu = buildContextMenu()
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+        } else {
+            onToggleChineseMode?()
+        }
+    }
+
+    private func buildContextMenu() -> NSMenu {
+        let menu = NSMenu(title: "SmartChinesePinyin")
+        let toggleTitle = isChineseMode ? "切换到英文模式（双击 ⌘）" : "切换到中文模式（双击 ⌘）"
+        let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(menuToggleMode(_:)), keyEquivalent: "")
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+        menu.addItem(.separator())
+
+        let scheme = currentSchemeProvider?() ?? .fullPinyin
+        let fullItem = NSMenuItem(title: "全拼模式", action: #selector(menuSelectFullPinyin(_:)), keyEquivalent: "")
+        fullItem.target = self
+        fullItem.state = (scheme == .fullPinyin) ? .on : .off
+        menu.addItem(fullItem)
+
+        let xiaoheItem = NSMenuItem(title: "小鹤双拼模式", action: #selector(menuSelectXiaohe(_:)), keyEquivalent: "")
+        xiaoheItem.target = self
+        xiaoheItem.state = (scheme == .xiaohe) ? .on : .off
+        menu.addItem(xiaoheItem)
+        menu.addItem(.separator())
+
+        let prefItem = NSMenuItem(title: "偏好设置...", action: #selector(menuShowPreferences(_:)), keyEquivalent: "")
+        prefItem.target = self
+        menu.addItem(prefItem)
+        return menu
+    }
+
+    @objc private func menuToggleMode(_ sender: Any?) { onToggleChineseMode?() }
+    @objc private func menuSelectFullPinyin(_ sender: Any?) { onSelectScheme?(.fullPinyin) }
+    @objc private func menuSelectXiaohe(_ sender: Any?) { onSelectScheme?(.xiaohe) }
+    @objc private func menuShowPreferences(_ sender: Any?) { onShowPreferences?() }
+}
+
 /// Shared runtime owned by the macOS InputMethodKit server process.
 @MainActor
 final class IMRuntime {
     static let shared = IMRuntime()
+    static let chineseInputModeID = "com.smartpinyin.inputmethod.SmartPinyin.hans"
+    static let imBundleID = "com.smartpinyin.inputmethod.SmartPinyin"
 
     let engine: InputEngine
     let candidatePanel: SogouCandidatePanelController
     let statusBarPanel: SogouStatusBarPanelController
+    let menuBarIndicator: MenuBarModeIndicator
     let preferencesWindow: PreferencesWindowController
     let windowContextReader = WindowContextReader()
     weak var activeClient: (any IMKTextInput & NSObjectProtocol)?
@@ -24,9 +153,10 @@ final class IMRuntime {
     private var markedClearGeneration: UInt64 = 0
     private var lastStatusBarSignature: String = ""
     private var globalModifierMonitor: Any?
-    private var globalPendingModifierKeyCode: UInt16?
-    private var lastHandledModifierAcceptUptime: TimeInterval = 0
+    let modifierTapDetector = ModifierTapDetector(maxTapDuration: 0.40, dedupWindow: 0.04, doubleTapInterval: 0.45)
     private var acceptKeyEventTap: AcceptKeyEventTap?
+    private var pendingModifierAcceptWorkItem: DispatchWorkItem?
+    private var pendingModifierAcceptGeneration: UInt64 = 0
 
     // Cursor-departure / caret-drift detection state (timer ONLY runs while candidatePanel is visible!)
     private var caretDriftTimer: Timer?
@@ -47,6 +177,7 @@ final class IMRuntime {
         self.engine = engine
         self.candidatePanel = SogouCandidatePanelController()
         self.statusBarPanel = SogouStatusBarPanelController()
+        self.menuBarIndicator = MenuBarModeIndicator()
         self.preferencesWindow = PreferencesWindowController(
             settings: engine.settings,
             snapshot: engine.currentSnapshot
@@ -55,10 +186,14 @@ final class IMRuntime {
         wireCallbacks()
         observeCrossProcessSettings()
         observeWorkspaceFocusChanges()
+        observeSelectedInputSourceChanges()
         installModifierAcceptFallbackMonitor()
         installAcceptKeyEventTap()
         ensureBundledLLMDaemon()
         engine.refreshLLMStatus()
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshMenuBarModeIndicatorVisibility()
+        }
     }
 
     func ensureBundledLLMDaemon() {
@@ -97,8 +232,10 @@ final class IMRuntime {
     }
 
     func clearActiveClient() {
+        cancelPendingModifierAccept()
         stopCaretDriftWatcher()
         markedClearGeneration &+= 1
+        modifierTapDetector.resetPending()
         activeClient = nil
         hasMarkedTextInClient = false
         lastMarkedTextSent = ""
@@ -338,31 +475,173 @@ final class IMRuntime {
         workspaceObservers = [appObs, spaceObs]
     }
 
-    func markModifierAcceptHandled() {
-        lastHandledModifierAcceptUptime = ProcessInfo.processInfo.systemUptime
-        globalPendingModifierKeyCode = nil
+    func noteModifierDisqualifyingActivity(
+        at time: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        eventTimestamp: TimeInterval = 0
+    ) {
+        cancelPendingModifierAccept()
+        modifierTapDetector.noteDisqualifyingActivity(at: time, eventTimestamp: eventTimestamp)
+    }
+
+    func cancelPendingModifierAccept() {
+        pendingModifierAcceptGeneration &+= 1
+        pendingModifierAcceptWorkItem?.cancel()
+        pendingModifierAcceptWorkItem = nil
+    }
+
+    /// If a single-tap Command AI-accept is waiting briefly to disambiguate from a double-Command toggle,
+    /// commit it immediately when the user resumes typing a normal character.
+    func flushPendingModifierAcceptIfNeeded(client: (any IMKTextInput & NSObjectProtocol)?) {
+        guard pendingModifierAcceptWorkItem != nil else { return }
+        cancelPendingModifierAccept()
+        let curMode = engine.currentSnapshot.mode
+        guard curMode == .nextPredict || curMode == .composing else { return }
+        let targetClient = client ?? activeClient
+        let action = engine.handle(.acceptRecommend)
+        apply(action: action, to: targetClient)
+    }
+
+    func isCurrentKeyboardInputSourceSmartPinyin() -> Bool {
+        guard let current = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
+            return false
+        }
+        if let rawBundle = TISGetInputSourceProperty(current, kTISPropertyBundleID) {
+            let bid = Unmanaged<CFString>.fromOpaque(rawBundle).takeUnretainedValue() as String
+            if bid == Self.imBundleID { return true }
+        }
+        if let rawID = TISGetInputSourceProperty(current, kTISPropertyInputSourceID) {
+            let sid = Unmanaged<CFString>.fromOpaque(rawID).takeUnretainedValue() as String
+            if sid.hasPrefix(Self.imBundleID) { return true }
+        }
+        return false
+    }
+
+    private func observeSelectedInputSourceChanges() {
+        let name = Notification.Name(rawValue: kTISNotifySelectedKeyboardInputSourceChanged as String)
+        DistributedNotificationCenter.default().addObserver(
+            forName: name,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshMenuBarModeIndicatorVisibility()
+            }
+        }
+    }
+
+    func refreshMenuBarModeIndicatorVisibility(forceVisible: Bool = false) {
+        let active = forceVisible || isCurrentKeyboardInputSourceSmartPinyin()
+        menuBarIndicator.update(isChineseMode: engine.isChineseMode)
+        menuBarIndicator.setVisible(active)
+    }
+
+    func syncMenuBarModeIndicator(isChineseMode: Bool) {
+        menuBarIndicator.update(isChineseMode: isChineseMode)
+    }
+
+    /// Unified handler for modifier `flagsChanged` events from `SmartPinyinController` and the global fallback monitor.
+    /// Returns `true` if a standalone modifier tap was consumed as an IME action.
+    @discardableResult
+    func handleFlagsChanged(
+        keyCode: UInt16,
+        modifierFlags: NSEvent.ModifierFlags,
+        eventTimestamp: TimeInterval,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        client: (any IMKTextInput & NSObjectProtocol)?,
+        fromGlobalMonitor: Bool = false
+    ) -> Bool {
+        let primaryMods = Self.primaryModifierMask(from: modifierFlags)
+        // Any new modifier press while a single-tap Command accept is waiting immediately cancels
+        // the deferred accept so a 2nd Command tap cleanly becomes a double-⌘ mode toggle (or Cmd+key chord).
+        if !primaryMods.isEmpty && pendingModifierAcceptWorkItem != nil {
+            cancelPendingModifierAccept()
+        }
+        let tappedCode = modifierTapDetector.handleFlagsChanged(
+            keyCode: keyCode,
+            activeModifiers: primaryMods,
+            time: now,
+            eventTimestamp: eventTimestamp,
+            externalDisqualifyingTime: acceptKeyEventTap?.lastHardwareKeyDownUptime ?? 0,
+            anyMouseButtonPressed: NSEvent.pressedMouseButtons != 0
+        )
+        guard let tappedCode else { return false }
+
+        let targetClient = client ?? activeClient
+        if fromGlobalMonitor && (targetClient == nil || NSApp.isActive) {
+            return false
+        }
+
+        let settings = engine.settings
+        let curMode = engine.currentSnapshot.mode
+        let isCommandTap = (tappedCode == UInt16(kVK_Command) || tappedCode == UInt16(kVK_RightCommand))
+        let matchesModifierAccept = settings.effectiveAcceptKeyIsModifier
+            && settings.effectiveAcceptKeyCode == tappedCode
+            && (curMode == .nextPredict || curMode == .composing)
+
+        if isCommandTap {
+            if modifierTapDetector.consumeDoubleCommandTap(at: now, eventTimestamp: eventTimestamp) {
+                cancelPendingModifierAccept()
+                let action = engine.handle(.shiftTap)
+                apply(action: action, to: targetClient)
+                return true
+            }
+            // Disambiguate single-tap Command (accept recommendation) from double-tap Command (toggle 中/En):
+            // wait briefly (0.24s) for a 2nd Command press down before committing the single-tap accept.
+            if matchesModifierAccept {
+                cancelPendingModifierAccept()
+                let gen = pendingModifierAcceptGeneration
+                let work = DispatchWorkItem { [weak self, weak targetClient] in
+                    guard let self, self.pendingModifierAcceptGeneration == gen else { return }
+                    self.pendingModifierAcceptWorkItem = nil
+                    let liveMode = self.engine.currentSnapshot.mode
+                    guard liveMode == .nextPredict || liveMode == .composing else { return }
+                    let action = self.engine.handle(.acceptRecommend)
+                    self.apply(action: action, to: targetClient ?? self.activeClient)
+                }
+                pendingModifierAcceptWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: work)
+                return true
+            }
+            return false
+        }
+
+        if matchesModifierAccept {
+            modifierTapDetector.noteDisqualifyingActivity(at: now, eventTimestamp: eventTimestamp)
+            let action = engine.handle(.acceptRecommend)
+            apply(action: action, to: targetClient)
+            return true
+        }
+        return false
     }
 
     /// Global monitor for:
-    /// 1. Standalone modifier accept keys (e.g. Left ⌘ / Right ⌘ / Right ⌥) in Electron/Chrome apps.
-    /// 2. Immediate cursor-departure dismissal on mouse clicks or scrolling outside our floating panels!
+    /// 1. Mouse click/drag/scroll & keyDown disqualification so Shift+Select / Shift+Click / Shift+Drag never toggle 中/En.
+    /// 2. Standalone modifier fallback (accept keys & Shift when `AcceptKeyEventTap` provides full keyDown visibility).
+    /// 3. Immediate cursor-departure dismissal on mouse clicks or scrolling outside our floating panels!
     private func installModifierAcceptFallbackMonitor() {
         globalModifierMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.flagsChanged, .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+            matching: [
+                .flagsChanged, .keyDown,
+                .leftMouseDown, .rightMouseDown, .otherMouseDown,
+                .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+                .scrollWheel
+            ]
         ) { [weak self] event in
             let evType = event.type
             // CRITICAL: AppKit throws NSInternalInconsistencyException if `keyCode` is accessed on mouse/scroll events!
             let evKeyCode: UInt16 = (evType == .flagsChanged || evType == .keyDown) ? event.keyCode : 0
             let evFlags = event.modifierFlags
+            let evTimestamp = event.timestamp
+            let now = ProcessInfo.processInfo.systemUptime
             let scrollDX = (evType == .scrollWheel) ? abs(event.scrollingDeltaX) : 0
             let scrollDY = (evType == .scrollWheel) ? abs(event.scrollingDeltaY) : 0
             let mouseLoc = NSEvent.mouseLocation
 
-            Task { @MainActor [weak self] in
+            let handleOnMain: @MainActor () -> Void = { [weak self] in
                 guard let self else { return }
                 if evType != .flagsChanged {
-                    // Any normal key press, click, or scroll cancels a pending standalone modifier tap!
-                    self.globalPendingModifierKeyCode = nil
+                    // Any normal key press, mouse click, drag, or scroll immediately disqualifies a pending Shift/modifier tap!
+                    self.noteModifierDisqualifyingActivity(at: now, eventTimestamp: evTimestamp)
 
                     // Mouse click outside our candidate/status panels means the user's cursor is leaving!
                     if evType == .leftMouseDown || evType == .rightMouseDown || evType == .otherMouseDown {
@@ -408,45 +687,41 @@ final class IMRuntime {
                     }
                     return
                 }
-                let settings = self.engine.settings
-                guard settings.effectiveAcceptKeyIsModifier,
-                      let targetCode = settings.effectiveAcceptKeyCode else {
-                    self.globalPendingModifierKeyCode = nil
-                    return
+
+                // Only process global `.flagsChanged` fallback when `AcceptKeyEventTap` is installed (guaranteeing
+                // full hardware `.keyDown` visibility so Shift+A / Shift+Arrow can NEVER be misclassified as a tap!).
+                guard self.acceptKeyEventTap?.isInstalled == true,
+                      self.activeClient != nil,
+                      !NSApp.isActive else { return }
+                self.handleFlagsChanged(
+                    keyCode: evKeyCode,
+                    modifierFlags: evFlags,
+                    eventTimestamp: evTimestamp,
+                    now: now,
+                    client: self.activeClient,
+                    fromGlobalMonitor: true
+                )
+            }
+
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    handleOnMain()
                 }
-
-                let primaryMask: NSEvent.ModifierFlags = [.shift, .control, .option, .command]
-                let mods = evFlags.intersection(primaryMask)
-                let code = evKeyCode
-                let targetFlag = Self.modifierFlag(forKeyCode: targetCode)
-
-                if code == targetCode, let flag = targetFlag, mods == flag {
-                    self.globalPendingModifierKeyCode = code
-                } else if code == targetCode, mods.isEmpty, self.globalPendingModifierKeyCode == code {
-                    self.globalPendingModifierKeyCode = nil
-                    let now = ProcessInfo.processInfo.systemUptime
-                    guard (now - self.lastHandledModifierAcceptUptime) > 0.08 else { return }
-                    let curMode = self.engine.currentSnapshot.mode
-                    guard let client = self.activeClient,
-                          (curMode == .nextPredict || curMode == .composing) else { return }
-                    self.lastHandledModifierAcceptUptime = now
-                    let action = self.engine.handle(.acceptRecommend)
-                    self.apply(action: action, to: client)
-                } else {
-                    self.globalPendingModifierKeyCode = nil
+            } else {
+                Task { @MainActor in
+                    handleOnMain()
                 }
             }
         }
     }
 
-    static func modifierFlag(forKeyCode keyCode: UInt16) -> NSEvent.ModifierFlags? {
-        switch Int(keyCode) {
-        case kVK_Shift, kVK_RightShift: return .shift
-        case kVK_Command, kVK_RightCommand: return .command
-        case kVK_Option, kVK_RightOption: return .option
-        case kVK_Control, kVK_RightControl: return .control
-        default: return nil
-        }
+    static func primaryModifierMask(from flags: NSEvent.ModifierFlags) -> PrimaryModifierMask {
+        var out: PrimaryModifierMask = []
+        if flags.contains(.shift) { out.insert(.shift) }
+        if flags.contains(.control) { out.insert(.control) }
+        if flags.contains(.option) { out.insert(.option) }
+        if flags.contains(.command) { out.insert(.command) }
+        return out
     }
 
     private func observeCrossProcessSettings() {
@@ -517,6 +792,18 @@ final class IMRuntime {
         }
         statusBarPanel.viewModel.onToggleScheme = { [weak self] in
             self?.engine.toggleScheme()
+        }
+        menuBarIndicator.onToggleChineseMode = { [weak self] in
+            self?.engine.toggleChineseMode()
+        }
+        menuBarIndicator.onSelectScheme = { [weak self] scheme in
+            self?.engine.setScheme(scheme)
+        }
+        menuBarIndicator.onShowPreferences = { [weak self] in
+            self?.showPreferences(tab: 0)
+        }
+        menuBarIndicator.currentSchemeProvider = { [weak self] in
+            self?.engine.settings.scheme ?? .fullPinyin
         }
         statusBarPanel.viewModel.onTogglePunctuation = { [weak self] in
             self?.engine.togglePunctuationMode()
@@ -750,6 +1037,9 @@ final class IMRuntime {
             settings: engine.settings
         )
 
+        // Keep macOS menu-bar mode indicator (`中` vs `En`) in lock-step with engine mode
+        syncMenuBarModeIndicator(isChineseMode: snapshot.isChineseMode)
+
         // Only redraw floating status bar when status-bar-visible state actually changed
         let s = engine.settings
         let statusSig = "\(snapshot.isChineseMode)|\(snapshot.scheme.rawValue)|\(snapshot.isFullWidthPunctuation)|\(snapshot.taskContextLength)|\(snapshot.llmStatus.connected)|\(s.showFloatingStatusBar)|\(s.candidatePositionMode.rawValue)|\(s.theme.rawValue)|\(s.useFrostedGlass)|\(Int(round(s.candidateOpacity * 100)))|\(s.enableLLMPrediction)"
@@ -841,6 +1131,7 @@ final class IMAppDelegate: NSObject, NSApplicationDelegate {
 
 // Entry point for macOS InputMethodKit executable
 let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
 let delegate = IMAppDelegate()
 app.delegate = delegate
 app.run()

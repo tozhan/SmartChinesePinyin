@@ -177,7 +177,7 @@ public final class SogouCandidatePanelController {
         lastExplicitHostWindow = hostWindowFrame
 
         // Include page numbers, selection, feedback toast, and AI badge state so resizing NEVER uses a stale frame!
-        let visibleSig = "\(snapshot.mode.rawValue)|\(snapshot.preeditDisplay)|\(snapshot.secondaryHint)|\(snapshot.currentPage)/\(snapshot.totalPages)|\(snapshot.selectedIndexInPage)|\(snapshot.llmStatus.isPredicting)|\(snapshot.llmStatus.connected)|\(settings.layout.rawValue)|\(settings.compactCandidateBar)|\(settings.effectiveAcceptKeyBadge)|\(viewModel.feedbackMessage ?? "")|" +
+        let visibleSig = "\(snapshot.isChineseMode)|\(snapshot.mode.rawValue)|\(snapshot.preeditDisplay)|\(snapshot.secondaryHint)|\(snapshot.currentPage)/\(snapshot.totalPages)|\(snapshot.selectedIndexInPage)|\(snapshot.llmStatus.isPredicting)|\(snapshot.llmStatus.connected)|\(settings.layout.rawValue)|\(settings.compactCandidateBar)|\(settings.effectiveAcceptKeyBadge)|\(viewModel.feedbackMessage ?? "")|" +
             snapshot.visibleCandidates.map { "\($0.text):\($0.annotation ?? "")" }.joined(separator: ",")
         let size: NSSize
         let needsMeasure = (visibleSig != lastContentSignature || frostedChanged || !panel.isVisible)
@@ -540,7 +540,7 @@ public struct SogouCandidateCardView: View {
     }
 
     private var palette: SogouPalette {
-        SogouPalette.palette(for: viewModel.theme)
+        SogouPalette.palette(for: viewModel.theme, isChineseMode: snap.isChineseMode)
     }
 
     private var snap: InputStateSnapshot {
@@ -597,7 +597,8 @@ public struct SogouCandidateCardView: View {
             cornerRadius: cornerRadius,
             palette: palette,
             useFrostedGlass: viewModel.useFrostedGlass,
-            borderOpacity: viewModel.useFrostedGlass ? 0.85 : 1.0
+            borderOpacity: viewModel.useFrostedGlass ? 0.90 : 1.0,
+            borderLineWidth: snap.isChineseMode ? 1.0 : 1.35
         )
     }
 
@@ -708,8 +709,17 @@ public struct SogouCandidateCardView: View {
     private var headerBar: some View {
         HStack(spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 5) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(palette.accent)
+                    .frame(width: 3, height: viewModel.compactMode ? 13 : 14)
+                    .alignmentGuide(.firstTextBaseline) { d in d[.bottom] - 1.5 }
+
                 Text(snap.preeditDisplay)
-                    .font(.system(size: viewModel.compactMode ? 13 : 14, weight: .semibold, design: .rounded))
+                    .font(.system(
+                        size: viewModel.compactMode ? 13 : 14,
+                        weight: .semibold,
+                        design: snap.isChineseMode ? .rounded : .monospaced
+                    ))
                     .foregroundColor(palette.preeditText)
                     .lineLimit(1)
 
@@ -727,12 +737,12 @@ public struct SogouCandidateCardView: View {
             HStack(spacing: 4) {
                 feedbackBadge
 
-                Text(snap.scheme.shortBadge)
-                    .font(.system(size: 9.5, weight: .semibold))
+                Text(snap.isChineseMode ? snap.scheme.shortBadge : "EN")
+                    .font(.system(size: 9.5, weight: .bold, design: snap.isChineseMode ? .default : .rounded))
                     .foregroundColor(palette.schemeBadgeText)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1.5)
-                    .background(Capsule().fill(palette.schemeBadgeBackground.opacity(0.85)))
+                    .background(Capsule().fill(palette.schemeBadgeBackground.opacity(snap.isChineseMode ? 0.85 : 0.95)))
 
                 if !viewModel.compactMode && snap.taskContextLength > 0 {
                     HStack(spacing: 2.5) {
@@ -840,7 +850,15 @@ public struct SogouCandidateCardView: View {
                 .lineLimit(1)
 
             if let badge = cand.annotation, !badge.isEmpty,
-               (!viewModel.compactMode || indexInPage == 0 || cand.source == .llmGenerated) {
+               (!viewModel.compactMode
+                || indexInPage == 0
+                || cand.source == .llmGenerated
+                || cand.source == .llmNextPredict
+                || badge == "AI推荐"
+                || badge == "AI预测"
+                || badge == "AI续写"
+                || badge == "AI·EN"
+                || badge == "AI") {
                 Text(badge)
                     .font(.system(size: 8.5, weight: .bold))
                     .foregroundColor(cand.isLLMEnhanced ? palette.aiBadgeText : palette.mutedText)

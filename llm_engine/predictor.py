@@ -102,6 +102,7 @@ class TaskCacheSlot:
     last_log_probs: np.ndarray  # shape: (vocab_size,) float32
     last_used_ts: float = field(default_factory=time.monotonic)
     cached_recs: Optional[List[AutoRecItem]] = field(default=None)
+    cached_en_recs: Optional[List[AutoRecItem]] = field(default=None)
 
 
 def _phrase_syllables(text: str) -> Tuple[str, ...]:
@@ -134,22 +135,45 @@ def _matches_prefix_spans(
     return True
 
 
-def _apply_user_casing(candidate: str, raw_input: str) -> str:
-    """Respect explicit user capitalization (e.g. `Cache` -> `Cache`, `API` -> `API`) while preserving
-    known mixed-case brand/tech names (e.g. `macOS`, `SwiftUI`, `GitHub`) when user typed lowercase."""
+def _apply_user_casing(
+    candidate: str,
+    raw_input: str,
+    auto_capitalize: bool = False,
+    preserve_exact_case: bool = False,
+) -> str:
+    """Default all English candidates to lowercase unless the user explicitly typed uppercase in `raw_input`:
+    - No uppercase in `raw_input` -> `candidate.lower()`.
+    - ALL-CAPS `raw_input` (`API`, `BE`, `TODO`) -> `candidate.upper()`.
+    - Internal CamelCase `raw_input` (`macO`, `gitH`) -> preserve CamelCase.
+    - Leading uppercase `raw_input` (`The`, `Cac`, `Swi`, `De`) -> preserve leading uppercase (and internal CamelCase/acronym)."""
     if not raw_input or not candidate:
-        return candidate
+        return candidate.lower() if candidate else candidate
+    if not any(c.isupper() for c in raw_input):
+        return candidate.lower()
     if raw_input.isupper() and len(raw_input) >= 2:
         return candidate.upper()
-    if raw_input[0].isupper() and candidate[0].islower():
-        return candidate[0].upper() + candidate[1:]
-    return candidate
+    if any(c.isupper() for c in raw_input[1:]):
+        if any(c.isupper() for c in candidate[1:]):
+            if raw_input[0].isupper() and candidate[0].islower():
+                return candidate[0].upper() + candidate[1:]
+            return candidate
+        low_c = candidate.lower()
+        if low_c.startswith(raw_input.lower()):
+            return raw_input + low_c[len(raw_input):]
+        return candidate
+    if raw_input[0].isupper():
+        is_all_caps = len(candidate) >= 2 and any(c.isupper() for c in candidate) and all(c.isupper() or c.isdigit() for c in candidate)
+        if is_all_caps or any(c.isupper() for c in candidate[1:]):
+            return candidate[0].upper() + candidate[1:] if candidate[0].islower() else candidate
+        low = candidate.lower()
+        return low[0].upper() + low[1:]
+    return candidate.lower()
 
 
-def _extract_context_english_words(context: str, prefix: str) -> List[str]:
+def _extract_context_english_words(context: str, prefix: str, min_prefix_len: int = 2) -> List[str]:
     """Return unique ASCII words/identifiers from `context` matching `prefix` (most recent first)."""
     low = prefix.lower()
-    if len(low) < 2:
+    if len(low) < min_prefix_len:
         return []
     found = CONTEXT_EN_WORD_RE.findall(context)
     results: List[str] = []
@@ -332,7 +356,16 @@ class MLXPinyinPredictor:
     def _encode_context(self, context: str) -> List[int]:
         if not context:
             return [self._bos_token_id]
-        tokens = self.tokenizer.encode(context, add_special_tokens=False)
+        # Strip trailing horizontal space after a word/char before BPE encoding: in Qwen2.5 BPE,
+        # English word tokens carry their own leading `'Ġ'` space (`Ġwant`, `Ġto`). Leaving a bare
+        # trailing `" "` encodes as standalone token 220 (`Ġ`), which collapses `'Ġ'`-word probabilities
+        # and breaks incremental KV cache prefix alignment on the next committed word!
+        enc_ctx = context
+        if enc_ctx[-1] in (" ", "\t"):
+            stripped = enc_ctx.rstrip(" \t")
+            if stripped and (stripped[-1].isalnum() or ("\u4e00" <= stripped[-1] <= "\u9fff") or stripped[-1] in (".", "!", "?", ",", ";", ":", "。", "！", "？")):
+                enc_ctx = stripped
+        tokens = self.tokenizer.encode(enc_ctx, add_special_tokens=False)
         if not tokens:
             return [self._bos_token_id]
         if len(tokens) > MAX_CONTEXT_TOKENS:
@@ -400,6 +433,7 @@ class MLXPinyinPredictor:
                 slot.token_ids = target_ids
                 slot.last_log_probs = log_probs
                 slot.cached_recs = None
+                slot.cached_en_recs = None
                 return slot, True
 
             # Completely divergent context for same task: release old KV sequence before reallocating
@@ -421,6 +455,7 @@ class MLXPinyinPredictor:
             last_log_probs=log_probs,
             last_used_ts=now,
             cached_recs=None,
+            cached_en_recs=None,
         )
         self._slots[task_id] = slot
         return slot, False
@@ -570,18 +605,65 @@ class MLXPinyinPredictor:
         slot.cached_recs = recs
         return recs[:max_items]
 
+    def _compute_english_auto_recommendations(
+        self,
+        slot: TaskCacheSlot,
+        context: str,
+        max_items: int = 6,
+    ) -> List[AutoRecItem]:
+        """Dedicated English next-word recommendations for continuous English typing (keeps natural connectors
+        like `to`, `the`, `for`, `with`, `this` and applies sentence-boundary auto-capitalization)."""
+        if len(self._english_ids_np) == 0:
+            slot.cached_en_recs = []
+            return []
+
+        lp0 = slot.last_log_probs
+        en_lps = lp0[self._english_ids_np]
+        en_k = min(32, len(en_lps))
+        en_rel = np.argpartition(en_lps, -en_k)[-en_k:]
+        en_rel = en_rel[np.argsort(en_lps[en_rel])[::-1]]
+
+        best_by_lower: Dict[str, Tuple[float, str]] = {}
+        for r in en_rel:
+            s_en = float(en_lps[r])
+            if s_en < -5.8:
+                continue
+            tid = int(self._english_ids_np[r])
+            word = self.pinyin_index.en_token_id_to_word.get(tid, "")
+            if not word or not word.isascii():
+                continue
+            low = word.lower()
+            if len(word) == 1 and low not in ("a", "i"):
+                continue
+            prev = best_by_lower.get(low)
+            if prev is None or s_en > prev[0]:
+                best_by_lower[low] = (s_en, word)
+
+        ranked = sorted(best_by_lower.values(), key=lambda x: x[0], reverse=True)
+        recs: List[AutoRecItem] = []
+        for s_en, word in ranked[: max(max_items, 8)]:
+            low = word.lower()
+            recs.append(AutoRecItem(text=low, syllables=(), score=s_en, badge="AI·EN", is_english=True))
+
+        slot.cached_en_recs = recs
+        return recs[:max_items]
+
     def predict_next(
         self,
         task_id: str,
         context: str,
         max_results: int = 6,
+        english_mode: bool = False,
     ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         if not context.strip():
             return {"ok": True, "predictions": [], "latency_ms": 0.0, "kv_cache_hit": False}
 
         slot, hit = self._sync_task_cache(task_id, context)
-        recs = self._compute_auto_recommendations(slot, max_items=max_results)
+        if english_mode:
+            recs = self._compute_english_auto_recommendations(slot, context, max_items=max_results)
+        else:
+            recs = self._compute_auto_recommendations(slot, max_items=max_results)
 
         predictions = [
             {
@@ -657,9 +739,9 @@ class MLXPinyinPredictor:
             )
 
         # ---- Step B: English Word Inference & Task-Context Identifier Completion ----
-        # Runs whenever english_mode OR raw_input >= 2 ASCII letters (covers mixed typing like "cache", "python", "Swift")
+        # Runs only when `english_mode` or `prefer_english` is active (pure Chinese mode skips English inference!)
         generated_en: Dict[str, Tuple[float, str]] = {}  # word -> (llm_logp, badge)
-        if len(raw_input) >= 2 and raw_input[0].isalpha():
+        if (english_mode or prefer_english) and len(raw_input) >= 1 and raw_input[0].isalpha():
             self._predict_english_words(
                 slot=slot,
                 lp0=lp0,
@@ -711,15 +793,15 @@ class MLXPinyinPredictor:
                     pool[text]["badge"] = badge
             else:
                 norm_gen_lp = gen_lp / (len(text) ** 0.72)
-                if norm_gen_lp < -4.2 and badge != "AI推荐":
+                if norm_gen_lp < -4.5 and badge != "AI推荐":
                     continue
                 if is_longer_ext:
-                    # Require strong LLM confidence before offering a longer proactive continuation
-                    if norm_gen_lp < -3.2:
+                    # Require reasonable LLM confidence before offering a longer proactive continuation
+                    if norm_gen_lp < -3.9 and badge != "AI推荐":
                         continue
-                    gen_base = ref_zh_base - 1.15
+                    gen_base = ref_zh_base - 0.85
                 else:
-                    gen_base = (ref_zh_base - 0.35) if badge == "AI推荐" else (ref_zh_base - 1.0)
+                    gen_base = (ref_zh_base - 0.25) if badge == "AI推荐" else (ref_zh_base - 0.85)
                 pool[text] = {
                     "text": text,
                     "pinyin": py,
@@ -740,7 +822,7 @@ class MLXPinyinPredictor:
                 entry = pool.pop(existing_key)
                 entry["text"] = best_text
                 entry["gen_logp"] = max(en_lp, entry["gen_logp"] if entry["gen_logp"] is not None else -99.0)
-                if badge in ("任务词", "AI·EN"):
+                if badge == "任务词" or (badge == "AI·EN" and entry.get("badge") != "常用"):
                     entry["badge"] = badge
                 pool[best_text] = entry
             else:
@@ -814,8 +896,8 @@ class MLXPinyinPredictor:
             if is_longer_zh_ext:
                 # Longer proactive extensions get a gentle bonus only when very confident,
                 # and are placed after #1 so Space never accidentally dumps long AI text!
-                ext_bonus = 0.25 if norm_lp > -2.6 else -1.2
-            elif is_proactive_ext and norm_lp > -3.2:
+                ext_bonus = 0.45 if norm_lp > -2.8 else (-0.35 if norm_lp > -3.6 else -1.0)
+            elif is_proactive_ext and norm_lp > -3.6:
                 ext_bonus = 0.65
             elif is_proactive_ext:
                 ext_bonus = -0.8
@@ -825,11 +907,15 @@ class MLXPinyinPredictor:
             en_bias = 0.0
             if is_en:
                 exact_match = (text.lower() == raw_input.lower())
+                extra_chars = max(0, len(text) - len(raw_input))
+                # Prefer shorter English completions matching the user's current prefix unless
+                # a longer word is strongly favored by context or is an explicit task identifier.
+                len_penalty = min(2.4, extra_chars * 0.28)
                 if english_mode or prefer_english:
                     if info["badge"] == "任务词":
-                        en_bias += 1.4 if exact_match else 1.0
+                        en_bias += 1.6 if exact_match else (1.0 - min(0.6, extra_chars * 0.06))
                     else:
-                        en_bias += 1.2 if exact_match else 0.6
+                        en_bias += 1.5 if exact_match else (0.6 - len_penalty)
                 else:
                     # Lowercase Chinese-pinyin input (e.g. `de` with `DES` in context, or `cache` vs `擦车`):
                     # Never let a task-context English word override high-frequency Chinese or user history!
@@ -861,7 +947,7 @@ class MLXPinyinPredictor:
                 if badge is None:
                     if source == "llm_generated":
                         badge = "AI预测"
-                    elif has_context and norm_lp > -3.2 and coverage_ratio >= 0.99:
+                    elif has_context and norm_lp > -3.6 and coverage_ratio >= 0.99:
                         badge = "AI"
 
             scored_items.append(
@@ -872,12 +958,25 @@ class MLXPinyinPredictor:
                     "source": source,
                     "consumed_syllables": consumed,
                     "annotation": badge,
+                    "_norm_lp": norm_lp,
                     "_is_longer_zh_ext": is_longer_zh_ext,
                     "_is_partial_en": is_en and (text.lower() != raw_input.lower()),
                 }
             )
 
         scored_items.sort(key=lambda x: x["score"], reverse=True)
+        if english_mode and raw_input:
+            low_raw = raw_input.lower()
+            exact_idx = next(
+                (
+                    i for i, it in enumerate(scored_items)
+                    if it["text"].lower() == low_raw
+                    and (float(pool.get(it["text"], {}).get("base_score", 0.0)) >= 9.0 or len(raw_input) == 1)
+                ),
+                None,
+            )
+            if exact_idx is not None and exact_idx > 0:
+                scored_items.insert(0, scored_items.pop(exact_idx))
         if not english_mode and primary_syls:
             scored_items = self._apply_ux_guardrails(
                 scored_items=scored_items,
@@ -933,6 +1032,52 @@ class MLXPinyinPredictor:
                 anchors.sort(key=lambda it: float(pool.get(it["text"], {}).get("base_score", 0.0)), reverse=True)
                 anchor_texts = {it["text"] for it in anchors}
                 items = anchors + [it for it in items if it["text"] not in anchor_texts]
+
+        # 2b. For complete multi-syllable inputs (`yin'wei` -> 因为, `wo'men` -> 我们), prevent obscure
+        #     homophones (>150x rarer in corpus: base_score <= anchor - 2.2) with weak LLM probability
+        #     from jumping ahead of dominant dictionary words (`base_score >= 11.0`).
+        if not prefer_english and total_syls >= 2 and all_complete:
+            exact_zh_bases = [
+                float(pool.get(it["text"], {}).get("base_score", 0.0))
+                for it in items
+                if not it["_is_partial_en"] and not it["_is_longer_zh_ext"]
+                and not str(it.get("source", "")).startswith("llm_english")
+                and int(it.get("consumed_syllables", 0)) >= total_syls
+            ]
+            top_base = max(exact_zh_bases) if exact_zh_bases else 0.0
+            if top_base >= 11.0:
+                dominant_anchors = [
+                    it for it in items
+                    if not it["_is_partial_en"] and not it["_is_longer_zh_ext"]
+                    and not str(it.get("source", "")).startswith("llm_english")
+                    and int(it.get("consumed_syllables", 0)) >= total_syls
+                    and float(pool.get(it["text"], {}).get("base_score", 0.0)) >= 11.0
+                ]
+                if dominant_anchors:
+                    anchor_texts = {it["text"] for it in dominant_anchors}
+                    first_anchor_idx = next(i for i, it in enumerate(items) if it["text"] in anchor_texts)
+                    # Only keep non-anchor items ahead of the first dominant anchor if they are either
+                    # comparable in frequency (`base_score > top_base - 2.2`) OR strongly predicted by LLM (`_norm_lp > -2.5`).
+                    leading_valid: List[Dict[str, Any]] = []
+                    demoted_obscure: List[Dict[str, Any]] = []
+                    for it in items[:first_anchor_idx]:
+                        it_base = float(pool.get(it["text"], {}).get("base_score", 0.0))
+                        it_lp = float(it.get("_norm_lp", -99.0))
+                        is_exact_en = str(it.get("source", "")).startswith("llm_english") and not it["_is_partial_en"]
+                        if is_exact_en or it_base > (top_base - 2.2) or it_lp > -2.5:
+                            leading_valid.append(it)
+                        else:
+                            demoted_obscure.append(it)
+                    if demoted_obscure:
+                        rest = items[first_anchor_idx:]
+                        # Place demoted obscure items right after the dominant anchors
+                        last_anchor_pos = max(i for i, it in enumerate(rest) if it["text"] in anchor_texts)
+                        items = (
+                            leading_valid
+                            + rest[: last_anchor_pos + 1]
+                            + demoted_obscure
+                            + rest[last_anchor_pos + 1 :]
+                        )
 
         # 3. Position #1 must remain exact-length; interleave up to 3 concise proactive AI continuations right after #1.
         exact_items = [it for it in items if not it["_is_longer_zh_ext"]]
@@ -992,10 +1137,24 @@ class MLXPinyinPredictor:
         # 1. Task-context English words/identifiers (e.g. `lldb-rpc-server`, `SmartPinyinIM`, `KVCache`)
         # Use TRUE LLM log-probability (never forge an upward clamp like max(lp, -2.5)!) so task words
         # only win when genuinely appropriate in context or explicitly requested (uppercase / non-pinyin).
-        ctx_words = _extract_context_english_words(context, raw_input)
+        # Skip ordinary dictionary words that merely happened to start an earlier sentence (`The`, `This`, `Please`)
+        # so they never hijack lowercase mid-sentence typing (`the`) with forced TitleCase!
+        ctx_words = _extract_context_english_words(context, raw_input, min_prefix_len=1 if english_mode else 2)
         for cw in ctx_words[:4]:
-            lp = self._score_english_candidate(slot, lp0, cw, allow_multi_forward=True)
-            out_english[cw] = (lp, "任务词")
+            is_plain_title_or_lower = (
+                cw.isalpha()
+                and len(cw) >= 2
+                and cw[1:].islower()
+                and not (cw.isupper())
+            )
+            if is_plain_title_or_lower:
+                low_cw = cw.lower()
+                # If the exact lowercase word is already a normal indexed English token, do not force it as `任务词`
+                if any(e.word == low_cw for e in self.pinyin_index.match_english_prefix(low_cw, limit=12)):
+                    continue
+            cased_cw = _apply_user_casing(cw, raw_input)
+            lp = self._score_english_candidate(slot, lp0, cased_cw, allow_multi_forward=True)
+            out_english[cased_cw] = (lp, "任务词")
 
         # 2. Direct O(1) lookup over Qwen2.5's indexed English tokens matching `raw_input`
         en_matches = self.pinyin_index.match_english_prefix(raw_input, limit=80)
@@ -1063,7 +1222,7 @@ class MLXPinyinPredictor:
         for lp, entry, consumed in scored_step1[:24]:
             if consumed == n:
                 is_ext = len(entry.syllables) > n
-                if is_ext and lp < -3.0:
+                if is_ext and lp < -3.8:
                     continue
                 badge = "AI推荐" if is_ext else "AI预测"
                 py = "'".join(entry.syllables)

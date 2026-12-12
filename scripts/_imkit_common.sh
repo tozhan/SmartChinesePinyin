@@ -5,6 +5,7 @@
 SP_LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 SP_BUNDLE_ID="com.smartpinyin.inputmethod.SmartPinyin"
 SP_MODE_ID="com.smartpinyin.inputmethod.SmartPinyin.hans"
+SP_LEGACY_EN_MODE_ID="com.smartpinyin.inputmethod.SmartPinyin.en"
 
 sp_unregister_workspace_bundles() {
   local root="$1"
@@ -100,40 +101,64 @@ sp_register_and_enable_imkit() {
   killall TextInputMenuAgent 2>/dev/null || true
   sleep 0.8
 
-  swift - <<'SWIFT' "$dest_app" "$SP_BUNDLE_ID" "$SP_MODE_ID"
+  swift - <<'SWIFT' "$dest_app" "$SP_BUNDLE_ID" "$SP_MODE_ID" "$SP_LEGACY_EN_MODE_ID"
 import Carbon
 import Foundation
 
 let url = URL(fileURLWithPath: CommandLine.arguments[1]) as CFURL
 let bundleID = CommandLine.arguments[2] as CFString
-let modeID = CommandLine.arguments[3]
+let zhModeID = CommandLine.arguments[3]
+let legacyEnModeID = CommandLine.arguments[4]
 
 print("TISRegisterInputSource status:", TISRegisterInputSource(url))
 
-func enableSources() -> Int {
-    var enabled = 0
+func isEnabled(_ src: TISInputSource) -> Bool {
+    guard let raw = TISGetInputSourceProperty(src, kTISPropertyInputSourceIsEnabled) else { return false }
+    return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(raw).takeUnretainedValue())
+}
+
+func syncSources() -> Int {
+    var enabledCount = 0
     let filter = [kTISPropertyBundleID!: bundleID] as CFDictionary
     guard let list = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource] else {
         return 0
     }
-    for src in list {
+    // Enable parent input method first, then the unified SmartChinesePinyin mode; disable any stale legacy `.en` mode.
+    let ordered = list.sorted { lhs, rhs in
+        let lMode = TISGetInputSourceProperty(lhs, kTISPropertyInputModeID)
+        let rMode = TISGetInputSourceProperty(rhs, kTISPropertyInputModeID)
+        return (lMode == nil) && (rMode != nil)
+    }
+    for src in ordered {
         let srcMode = unsafeBitCast(TISGetInputSourceProperty(src, kTISPropertyInputModeID), to: CFString?.self) as String?
         let kind = unsafeBitCast(TISGetInputSourceProperty(src, kTISPropertyInputSourceType), to: CFString?.self) as String?
-        if srcMode == nil || srcMode == modeID || kind == (kTISTypeKeyboardInputMode as String) {
+        if srcMode == legacyEnModeID {
+            let err = TISDisableInputSource(src)
+            print("TISDisableInputSource legacy mode=\(legacyEnModeID) ->", err)
+            continue
+        }
+        if srcMode == nil || srcMode == zhModeID || kind == (kTISTypeKeyboardInputMode as String) {
             let err = TISEnableInputSource(src)
             print("TISEnableInputSource kind=\(kind ?? "?") mode=\(srcMode ?? "(method)") ->", err)
-            if err == noErr { enabled += 1 }
+            if err == noErr { enabledCount += 1 }
         }
     }
-    return enabled
+    return enabledCount
 }
 
-var total = enableSources()
+var total = syncSources()
 if total == 0 {
     Thread.sleep(forTimeInterval: 0.4)
-    total = enableSources()
+    total = syncSources()
 }
 print("Enabled SmartPinyin input sources:", total)
+let verifyFilter = [kTISPropertyBundleID!: bundleID] as CFDictionary
+if let verifyList = TISCreateInputSourceList(verifyFilter, true)?.takeRetainedValue() as? [TISInputSource] {
+    for src in verifyList {
+        let srcMode = unsafeBitCast(TISGetInputSourceProperty(src, kTISPropertyInputModeID), to: CFString?.self) as String?
+        print("  verify mode=\(srcMode ?? "(method)") enabled=\(isEnabled(src))")
+    }
+}
 SWIFT
 
   open -g "$dest_app" 2>/dev/null || true

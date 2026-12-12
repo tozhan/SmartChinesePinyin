@@ -180,11 +180,14 @@ final class SmartPinyinCoreTests: XCTestCase {
         XCTAssertEqual(engine.handle(.character("1")), .commit("小鹤双拼"))
         XCTAssertEqual(engine.contextStore.currentContextText(), "你好，小鹤双拼")
 
-        // Shift tap toggles English mode — typing English right after Chinese auto-inserts a clean space!
+        // Shift tap toggles English mode — English mode offers candidate selection and auto-spaces after Chinese!
         XCTAssertEqual(engine.handle(.shiftTap), .handled)
         XCTAssertFalse(engine.currentSnapshot.isChineseMode)
-        XCTAssertEqual(engine.handle(.character("a")), .commit(" a"))
-        XCTAssertEqual(engine.contextStore.currentContextText(), "你好，小鹤双拼 a")
+        XCTAssertEqual(engine.handle(.character("a")), .handled)
+        XCTAssertEqual(engine.currentSnapshot.mode, .composing)
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "a")
+        XCTAssertEqual(engine.handle(.space), .commit(" a "))
+        XCTAssertEqual(engine.contextStore.currentContextText(), "你好，小鹤双拼 a ")
     }
 
     func testPartialSelectionAndBackspaceRollback() {
@@ -233,28 +236,54 @@ final class SmartPinyinCoreTests: XCTestCase {
             persistSettings: false
         )
 
-        // 1. Uppercase starts English composition directly in Chinese mode (`Ca` -> `Cache`!)
+        // Part A: Chinese mode must NEVER surface English candidates (even with English words in context!)
+        engine.syncSurroundingPrefix("我们使用 DES 和 lldb-rpc-server 排查")
+        for ch in "de" {
+            XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
+        }
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "的")
+        XCTAssertFalse(
+            engine.currentSnapshot.candidates.contains(where: { $0.source == .english || $0.source == .llmEnglish }),
+            "Chinese mode must not include English candidates"
+        )
+        XCTAssertEqual(engine.handle(.escape), .handled)
+
+        for ch in "python" {
+            XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
+        }
+        XCTAssertFalse(
+            engine.currentSnapshot.candidates.contains(where: { $0.source == .english || $0.source == .llmEnglish }),
+            "Chinese mode must not include English candidates for 'python'"
+        )
+        XCTAssertEqual(engine.handle(.escape), .handled)
+
+        // Part B: Switch to English mode (Shift) -> full English candidate selection (common words + task context + AI·EN)!
+        XCTAssertEqual(engine.handle(.shiftTap), .handled)
+        XCTAssertFalse(engine.currentSnapshot.isChineseMode)
+
+        // 1. Uppercase prefix (`Cac` -> `Cache`!)
+        engine.clearCurrentTaskContext()
         for ch in "Cac" {
             XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
         }
         XCTAssertEqual(engine.currentSnapshot.mode, .composing)
         XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "Cache")
-        XCTAssertEqual(engine.handle(.space), .commit("Cache"))
+        XCTAssertEqual(engine.handle(.space), .commit("Cache "))
 
-        // 2. Lowercase non-pinyin English word works seamlessly even in Xiaohe Shuangpin (`python` -> ` Python` after `Cache`!)
+        // 2. Lowercase English word (`python` -> `Python ` after `Cache `, no double space!)
         for ch in "python" {
             XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
         }
         let topPython = engine.currentSnapshot.candidates.first?.text ?? ""
         XCTAssertEqual(topPython.lowercased(), "python")
-        XCTAssertEqual(engine.handle(.space), .commit(" " + topPython))
+        XCTAssertEqual(engine.handle(.space), .commit(topPython + " "))
 
-        // 3. CamelCase started with lowercase (`mac` + `O` -> ` macOS` after `Python`!)
+        // 3. CamelCase (`macO` -> `macOS`)
         for ch in "macO" {
             XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
         }
         XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "macOS")
-        XCTAssertEqual(engine.handle(.space), .commit(" macOS"))
+        XCTAssertEqual(engine.handle(.space), .commit("macOS "))
 
         // 4. Task-context English identifier extraction (`lldb-rpc-server` -> typing `lld`)
         engine.syncSurroundingPrefix("我发现 lldb-rpc-server 内存很高，排查")
@@ -262,29 +291,37 @@ final class SmartPinyinCoreTests: XCTestCase {
             XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
         }
         XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "lldb-rpc-server")
-        XCTAssertEqual(engine.handle(.space), .commit(" lldb-rpc-server"))
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.annotation, "任务词")
+        XCTAssertEqual(engine.handle(.space), .commit(" lldb-rpc-server "))
 
-        // 5. Task-context English acronym (`DES`) MUST NEVER hijack common Chinese syllable `de` -> `的`,
-        //    while typing `De` (uppercase) or `des` (non-Chinese) still surfaces `DES` #1!
-        engine.syncSurroundingPrefix("我们使用 DES 算法来加密这个重要")
-        for ch in "de" {
+        // 5. LLM AI·EN merging in English mode: complete word `per` stays #1, while prefix `perf` leads with AI·EN `performance`
+        engine.clearCurrentTaskContext()
+        for ch in "per" {
             XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
         }
-        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "的", "DES in context must NOT hijack `de` -> `的`")
-        XCTAssertEqual(engine.handle(.space), .commit("的"))
-
-        // Typing uppercase `De` explicitly selects `DES` #1!
-        for ch in "De" {
-            XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
-        }
-        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "DES")
+        let enLLM: [LLMClient.PredictedItem] = [
+            LLMClient.PredictedItem(text: "performance", pinyin: "performance", score: 12.2, source: "llm_english", consumedSyllables: 1, annotation: "AI·EN"),
+            LLMClient.PredictedItem(text: "permission", pinyin: "permission", score: 11.1, source: "llm_english", consumedSyllables: 1, annotation: "AI·EN"),
+            // Any stray Chinese item from LLM must be filtered out in English mode
+            LLMClient.PredictedItem(text: "配置", pinyin: "pei'zhi", score: 15.0, source: "llm_generated", consumedSyllables: 2, annotation: "AI推荐"),
+        ]
+        engine.mergeLLMCandidates(enLLM, rawInputLength: engine.rawInput.count, primarySpans: [])
+        XCTAssertEqual(engine.mergedCandidates.first?.text, "per", "Complete English word 'per' must remain #1")
+        XCTAssertEqual(engine.mergedCandidates.dropFirst().first?.text, "performance")
+        XCTAssertEqual(engine.mergedCandidates.dropFirst().first?.annotation, "AI·EN")
+        XCTAssertFalse(engine.mergedCandidates.contains(where: { $0.text == "配置" }))
         XCTAssertEqual(engine.handle(.escape), .handled)
 
-        // Typing full `des` (not a clean Chinese word) selects `DES` #1!
-        for ch in "des" {
+        for ch in "perf" {
             XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
         }
-        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "DES")
+        engine.mergeLLMCandidates(
+            [LLMClient.PredictedItem(text: "performance", pinyin: "performance", score: 12.2, source: "llm_english", consumedSyllables: 1, annotation: "AI·EN")],
+            rawInputLength: engine.rawInput.count,
+            primarySpans: []
+        )
+        XCTAssertEqual(engine.mergedCandidates.first?.text, "performance")
+        XCTAssertEqual(engine.mergedCandidates.first?.annotation, "AI·EN")
         XCTAssertEqual(engine.handle(.escape), .handled)
     }
 
@@ -305,14 +342,16 @@ final class SmartPinyinCoreTests: XCTestCase {
         for ch in "shiyong" { _ = engine.handle(.character(String(ch))) }
         XCTAssertEqual(engine.handle(.space), .commit("使用"))
 
+        XCTAssertEqual(engine.handle(.shiftTap), .handled) // switch to English mode
         for ch in "Docker" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit(" Docker"))
+        XCTAssertEqual(engine.handle(.space), .commit(" Docker "))
 
         for ch in "build" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit(" build"))
+        XCTAssertEqual(engine.handle(.space), .commit("build "))
 
+        XCTAssertEqual(engine.handle(.shiftTap), .handled) // switch back to Chinese mode
         for ch in "kaifa" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit(" 开发"))
+        XCTAssertEqual(engine.handle(.space), .commit("开发"))
 
         XCTAssertEqual(engine.handle(.character(".")), .commit("。"))
         XCTAssertEqual(engine.contextStore.currentContextText(), "使用 Docker build 开发。")
@@ -320,10 +359,12 @@ final class SmartPinyinCoreTests: XCTestCase {
         // 1b. Existing space between two English words MUST NOT insert a second space!
         engine.clearCurrentTaskContext()
         engine.syncSurroundingPrefix("Docker ")
+        engine.setChineseMode(false)
         for ch in "build" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit("build"))
+        XCTAssertEqual(engine.handle(.space), .commit("build "))
 
         // 2. English alphanumeric token (Qwen2.5) -> Chinese gets space, while bare digits (2026年) do NOT!
+        engine.setChineseMode(true)
         engine.clearCurrentTaskContext()
         engine.syncSurroundingPrefix("支持 Qwen2.5")
         for ch in "moxing" { _ = engine.handle(.character(String(ch))) }
@@ -334,14 +375,13 @@ final class SmartPinyinCoreTests: XCTestCase {
         for ch in "nian" { _ = engine.handle(.character(String(ch))) }
         XCTAssertEqual(engine.handle(.space), .commit("年"))
 
-        // 3. Switching to English mode (Shift) right after Chinese auto-spaces only the 1st English letter
+        // 3. Switching to English mode (Shift) right after Chinese auto-spaces the committed English word
         engine.clearCurrentTaskContext()
         engine.syncSurroundingPrefix("测试")
         XCTAssertEqual(engine.handle(.shiftTap), .handled)
-        XCTAssertEqual(engine.handle(.character("A")), .commit(" A"))
-        XCTAssertEqual(engine.handle(.character("P")), .passThrough)
-        XCTAssertEqual(engine.handle(.character("I")), .passThrough)
-        XCTAssertEqual(engine.contextStore.currentContextText(), "测试 API")
+        for ch in "API" { XCTAssertEqual(engine.handle(.character(String(ch))), .handled) }
+        XCTAssertEqual(engine.handle(.space), .commit(" API "))
+        XCTAssertEqual(engine.contextStore.currentContextText(), "测试 API ")
 
         // 4. Enter commits raw English with auto-space after Chinese
         XCTAssertEqual(engine.handle(.shiftTap), .handled) // back to Chinese
@@ -353,51 +393,55 @@ final class SmartPinyinCoreTests: XCTestCase {
         // 5. Start of a NEW line (after Enter, click/cursor move, or multiline sync ending in `\n`)
         //    MUST NEVER insert a leading space before English words (in either Chinese or English mode)!
         XCTAssertEqual(engine.handle(.enter), .passThrough) // newline after " mytool"
+        engine.setChineseMode(false)
         for ch in "Code" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit("Code"), "English at start of new line must NOT have a leading space")
+        XCTAssertEqual(engine.handle(.space), .commit("Code "), "English at start of new line must NOT have a leading space")
 
         // 5b. Clicking a new line / pressing Cmd+Left / Home resets auto-space boundary while keeping AI context!
         let ctxBeforeReset = engine.contextStore.currentContextText()
         engine.resetImmediateAutoSpaceBoundary()
         XCTAssertEqual(engine.contextStore.currentContextText(), ctxBeforeReset, "AI context must stay intact across line/cursor resets")
         for ch in "Swift" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit("Swift"), "English after cursor move / click to line start must NOT have a leading space")
+        XCTAssertEqual(engine.handle(.space), .commit("Swift "), "English after cursor move / click to line start must NOT have a leading space")
 
         // 5c. English mode (via Shift) at start of new line after Chinese MUST NOT insert a leading space!
+        engine.setChineseMode(true)
         engine.syncSurroundingPrefix("上一行中文\n")
         XCTAssertEqual(engine.handle(.shiftTap), .handled) // enter English mode
-        XCTAssertEqual(engine.handle(.character("h")), .passThrough, "English mode at start of new line must pass through without leading space")
+        for ch in "hello" { XCTAssertEqual(engine.handle(.character(String(ch))), .handled) }
+        XCTAssertEqual(engine.handle(.space), .commit("hello "), "English mode at start of new line must not insert leading space")
         XCTAssertEqual(engine.handle(.shiftTap), .handled) // back to Chinese mode
 
         // 5d. Arrow movement away from Chinese word resets auto-space boundary -> no stray leading space!
         engine.syncSurroundingPrefix("你好")
         XCTAssertEqual(engine.handle(.arrowUp), .passThrough)
+        engine.setChineseMode(false)
         for ch in "Hello" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit("Hello"))
+        XCTAssertEqual(engine.handle(.space), .commit("Hello "))
 
         // 5e. Backspacing back to start of line clears auto-space boundary -> no stray leading space!
         engine.clearCurrentTaskContext()
         engine.syncSurroundingPrefix("测")
         XCTAssertEqual(engine.handle(.backspace), .passThrough)
         for ch in "Test" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit("Test"))
+        XCTAssertEqual(engine.handle(.space), .commit("Test "))
 
         // 5f. Mid-word English continuations MUST NEVER insert a space inside a single English word:
-        //     - 1-char prefix `T` + `est` / `ext` -> `Test` / `Text` (both Space & Enter, and after Chinese)
+        //     - 1-char prefix `T` (via 1/Enter) + `est` / `ext` -> `Test` / `Text`
         //     - 2-char prefix `Te` + `st` -> `Test`
         //     - Backspacing into an existing English word (`Testing` -> Backspace x3 -> `Test` + `ed` -> `Tested`)
         //     - Synced cursor right after English letters (`syncSurroundingPrefix("T")` / `"Test"` + suffix)
         //     - Raw Enter suffix after a whole word (`Docker` + `s` via Enter -> `Dockers`)
         engine.clearCurrentTaskContext()
         _ = engine.handle(.character("T"))
-        XCTAssertEqual(engine.handle(.space), .commit("T"))
+        XCTAssertEqual(engine.handle(.character("1")), .commit("T"))
         for ch in "est" { _ = engine.handle(.character(String(ch))) }
         XCTAssertEqual(engine.handle(.enter), .commit("est"), "T + est (Enter) must not insert space")
         XCTAssertEqual(engine.contextStore.currentContextText(), "Test")
 
         engine.clearCurrentTaskContext()
         _ = engine.handle(.character("T"))
-        XCTAssertEqual(engine.handle(.space), .commit("T"))
+        XCTAssertEqual(engine.handle(.character("1")), .commit("T"))
         for ch in "ext" { _ = engine.handle(.character(String(ch))) }
         let extSpaceCommit = engine.handle(.space)
         if case .commit(let committed) = extSpaceCommit {
@@ -416,14 +460,14 @@ final class SmartPinyinCoreTests: XCTestCase {
         engine.clearCurrentTaskContext()
         engine.syncSurroundingPrefix("使用")
         _ = engine.handle(.character("T"))
-        XCTAssertEqual(engine.handle(.space), .commit(" T"))
+        XCTAssertEqual(engine.handle(.character("1")), .commit(" T"))
         for ch in "est" { _ = engine.handle(.character(String(ch))) }
         XCTAssertEqual(engine.handle(.enter), .commit("est"))
         XCTAssertEqual(engine.contextStore.currentContextText(), "使用 Test")
 
         engine.clearCurrentTaskContext()
         for ch in "Testing" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit("Testing"))
+        XCTAssertEqual(engine.handle(.character("1")), .commit("Testing"))
         _ = engine.handle(.backspace)
         _ = engine.handle(.backspace)
         _ = engine.handle(.backspace)
@@ -443,11 +487,12 @@ final class SmartPinyinCoreTests: XCTestCase {
 
         engine.clearCurrentTaskContext()
         for ch in "Docker" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit("Docker"))
+        XCTAssertEqual(engine.handle(.character("1")), .commit("Docker"))
         _ = engine.handle(.character("s"))
         XCTAssertEqual(engine.handle(.enter), .commit("s"), "Raw Enter suffix after English word must not insert space")
 
         // 5g. Smart two-word boundary detection across separate candidate boxes (even with pre-keystroke host sync!):
+        //     - Standalone 1-letter English words (`I` + `am` -> `I am`) & raw literal on punctuation (`foo.`)
         //     - TitleCase + TitleCase (`Test` + `Case` -> `Test Case`, `API` + `Server` -> `API Server`)
         //     - Dictionary two words (`Docker` + host sync + `build` -> `Docker build`)
         //     - Compound word in ONE box (`codebase`) stays joined; in TWO separate boxes (`code` + `base`) gets space!
@@ -455,49 +500,60 @@ final class SmartPinyinCoreTests: XCTestCase {
         //       while 2-letter prefix forming a single dict word (`in` + `put` -> `input`, `Te` + `st` -> `Test`) stays joined!
         //     - Enter commits NEVER insert English-to-English space (`Test`↵ + `Case`↵ -> `TestCase`, `Docker`↵ + `build`↵ -> `Dockerbuild`)
         engine.clearCurrentTaskContext()
+        _ = engine.handle(.character("I"))
+        XCTAssertEqual(engine.handle(.space), .commit("I "))
+        for ch in "am" { _ = engine.handle(.character(String(ch))) }
+        XCTAssertEqual(engine.handle(.space), .commit("am "))
+        XCTAssertEqual(engine.contextStore.currentContextText(), "I am ")
+
+        engine.clearCurrentTaskContext()
+        for ch in "foo" { _ = engine.handle(.character(String(ch))) }
+        XCTAssertEqual(engine.handle(.character(".")), .commit("foo."))
+
+        engine.clearCurrentTaskContext()
         for ch in "Test" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit("Test"))
+        XCTAssertEqual(engine.handle(.character("1")), .commit("Test"))
         engine.syncSurroundingPrefix("Test") // simulates SmartPinyinController pre-keystroke host sync
         for ch in "Case" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit(" Case"), "Two separate TitleCase words must auto-space even after host sync")
+        XCTAssertEqual(engine.handle(.character("1")), .commit(" Case"), "Two separate TitleCase words must auto-space even after host sync")
         XCTAssertEqual(engine.contextStore.currentContextText(), "Test Case")
 
         engine.clearCurrentTaskContext()
         for ch in "API" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit("API"))
+        XCTAssertEqual(engine.handle(.character("1")), .commit("API"))
         engine.syncSurroundingPrefix("API")
         for ch in "Server" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit(" Server"))
+        XCTAssertEqual(engine.handle(.character("1")), .commit(" Server"))
 
         engine.clearCurrentTaskContext()
         for ch in "Docker" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit("Docker"))
+        XCTAssertEqual(engine.handle(.character("1")), .commit("Docker"))
         engine.syncSurroundingPrefix("Docker")
         for ch in "build" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit(" build"), "Two dictionary words must auto-space even after host sync")
+        XCTAssertEqual(engine.handle(.character("1")), .commit(" build"), "Two dictionary words must auto-space even after host sync")
 
         // Compound word: 1 box -> joined (`Keyboard`), 2 boxes -> spaced (`Key board`)
         engine.clearCurrentTaskContext()
         for ch in "Keyboard" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit("Keyboard"))
+        XCTAssertEqual(engine.handle(.space), .commit("Keyboard "))
 
         engine.clearCurrentTaskContext()
         for ch in "Key" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit("Key"))
+        XCTAssertEqual(engine.handle(.character("1")), .commit("Key"))
         for ch in "board" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit(" board"), "Two separate candidate boxes for compound parts must auto-space")
+        XCTAssertEqual(engine.handle(.character("1")), .commit(" board"), "Two separate candidate boxes for compound parts must auto-space")
 
         // 2-letter word / acronym boundaries
         engine.clearCurrentTaskContext()
         for ch in "AI" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit("AI"))
+        XCTAssertEqual(engine.handle(.character("1")), .commit("AI"))
         for ch in "Model" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit(" Model"))
+        XCTAssertEqual(engine.handle(.character("1")), .commit(" Model"))
 
         engine.clearCurrentTaskContext()
         engine.syncSurroundingPrefix("in")
         for ch in "memory" { _ = engine.handle(.character(String(ch))) }
-        let memCommit = engine.handle(.space)
+        let memCommit = engine.handle(.character("1"))
         if case .commit(let committed) = memCommit {
             XCTAssertEqual(committed.lowercased(), " memory", "'in' + 'memory' should auto-space")
         } else {
@@ -528,12 +584,13 @@ final class SmartPinyinCoreTests: XCTestCase {
         engine.clearCurrentTaskContext()
         engine.syncSurroundingPrefix(redactedPrefixZh)
         for ch in "Swift" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit("Swift"), "Existing space after Chinese must NOT insert a second space")
+        XCTAssertEqual(engine.handle(.space), .commit("Swift "), "Existing space after Chinese must NOT insert a second space")
 
         let redactedPrefixEn = SensitiveTextRedactor.redactPreservingBoundary("Swift ")
         XCTAssertEqual(redactedPrefixEn, "Swift ")
         engine.clearCurrentTaskContext()
         engine.syncSurroundingPrefix(redactedPrefixEn)
+        engine.setChineseMode(true)
         for ch in "kaifa" { _ = engine.handle(.character(String(ch))) }
         XCTAssertEqual(engine.handle(.space), .commit("开发"), "Existing space after English must NOT insert a second space")
 
@@ -544,10 +601,11 @@ final class SmartPinyinCoreTests: XCTestCase {
 
         // 6. Turning setting OFF disables auto-spacing completely
         engine.settings.autoSpaceBetweenZhAndEn = false
+        engine.setChineseMode(false)
         engine.clearCurrentTaskContext()
         engine.syncSurroundingPrefix("使用")
         for ch in "Swift" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit("Swift"))
+        XCTAssertEqual(engine.handle(.space), .commit("Swift "))
     }
 
     func testRapidTypingBurstLatencyAndSingleEmitPerKeystroke() {
@@ -1463,21 +1521,21 @@ final class SmartPinyinCoreTests: XCTestCase {
         // Chinese: 你好 (2 zh)
         for ch in "nihao" { _ = engine.handle(.character(String(ch))) }
         XCTAssertEqual(engine.handle(.space), .commit("你好"))
-        // English: Docker (1 en)
+        // Switch to English mode: Docker (1 en), mid-word T + est (1 en), hello + world (2 en)
+        _ = engine.handle(.shiftTap)
         for ch in "Docker" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertEqual(engine.handle(.space), .commit(" Docker"))
+        XCTAssertEqual(engine.handle(.space), .commit(" Docker "))
         // Mid-word T + est -> counts as 1 English word total (after space)
-        _ = engine.handle(.space)
         _ = engine.handle(.character("T"))
-        _ = engine.handle(.space)
+        _ = engine.handle(.character("1"))
         for ch in "est" { _ = engine.handle(.character(String(ch))) }
         _ = engine.handle(.enter)
-        // English mode (Shift): "hello world " -> 2 English words
-        _ = engine.handle(.shiftTap)
+        // English mode candidate commits: "hello" + " world" -> 2 English words
+        _ = engine.handle(.space)
         for ch in "hello" { _ = engine.handle(.character(String(ch))) }
         _ = engine.handle(.space)
         for ch in "world" { _ = engine.handle(.character(String(ch))) }
-        _ = engine.handle(.shiftTap) // flushes "world" on switch back to Chinese!
+        _ = engine.handle(.shiftTap) // commits " world" and switches back to Chinese!
         // Secure field must record NOTHING
         engine.setSecureFieldActive(true)
         for ch in "nihao" { _ = engine.handle(.character(String(ch))) }
@@ -1557,5 +1615,706 @@ final class SmartPinyinCoreTests: XCTestCase {
                 XCTAssertEqual(snap.secondaryHint, "ke'fu", "Matching Xiaohe & Full Pinyin syllables should not append '· 全拼'")
             }
         }
+    }
+
+    func testShiftTapAlwaysTogglesChineseAndEnglishEvenWithCandidatePanelVisible() {
+        var settings = SmartPinyinSettings()
+        settings.enableLLMPrediction = false
+        settings.enableNextInputPrediction = false
+        settings.scheme = .fullPinyin
+        settings.autoSpaceBetweenZhAndEn = true
+
+        let engine = InputEngine(
+            lexicon: LexiconStore(userDBPath: nil),
+            contextStore: TaskContextStore(),
+            settings: settings,
+            persistSettings: false
+        )
+        engine.activateTask(id: "shift_candidate_toggle_test")
+
+        // 1. Composing Chinese pinyin with candidate panel visible -> Shift commits raw text, hides panel, AND switches to English!
+        for ch in "nihao" {
+            XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
+        }
+        XCTAssertEqual(engine.currentSnapshot.mode, .composing)
+        XCTAssertTrue(engine.currentSnapshot.isChineseMode)
+        XCTAssertEqual(engine.handle(.shiftTap), .commit("nihao"))
+        XCTAssertFalse(engine.currentSnapshot.isChineseMode, "Shift while composing must switch to English mode")
+        XCTAssertEqual(engine.currentSnapshot.mode, .hidden)
+        XCTAssertFalse(engine.isComposing)
+        // Subsequent keystrokes in English mode enter English candidate composition, and Shift commits + switches back to Chinese!
+        XCTAssertEqual(engine.handle(.character("x")), .handled)
+        XCTAssertEqual(engine.currentSnapshot.mode, .composing)
+        XCTAssertEqual(engine.handle(.shiftTap), .commit("x"))
+        XCTAssertTrue(engine.currentSnapshot.isChineseMode)
+        XCTAssertEqual(engine.currentSnapshot.mode, .hidden)
+
+        // 2. Composing after existing Chinese text -> Shift auto-spaces raw ASCII and switches to English mode!
+        engine.clearCurrentTaskContext()
+        engine.syncSurroundingPrefix("测试")
+        for ch in "git" {
+            XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
+        }
+        XCTAssertEqual(engine.currentSnapshot.mode, .composing)
+        XCTAssertEqual(engine.handle(.shiftTap), .commit(" git"))
+        XCTAssertFalse(engine.currentSnapshot.isChineseMode)
+        XCTAssertEqual(engine.currentSnapshot.mode, .hidden)
+        XCTAssertEqual(engine.contextStore.currentContextText(), "测试 git")
+
+        // Toggle back to Chinese mode
+        XCTAssertEqual(engine.handle(.shiftTap), .handled)
+        XCTAssertTrue(engine.currentSnapshot.isChineseMode)
+
+        // 3. Partial selection composing (`committedPrefix` + remaining `rawInput`) -> Shift commits both and switches to English!
+        engine.clearCurrentTaskContext()
+        for ch in "jintiantianqi" {
+            _ = engine.handle(.character(String(ch)))
+        }
+        if let idx = engine.currentSnapshot.candidates.firstIndex(where: { $0.text == "今天" }) {
+            let page = idx / engine.settings.pageSize
+            for _ in 0..<page { engine.nextPage() }
+            let offset = idx % engine.settings.pageSize
+            XCTAssertEqual(engine.selectCandidateOnCurrentPage(pageOffset: offset), .handled)
+            XCTAssertEqual(engine.currentSnapshot.committedPrefix, "今天")
+            XCTAssertEqual(engine.currentSnapshot.rawInput, "tianqi")
+            XCTAssertEqual(engine.handle(.shiftTap), .commit("今天tianqi"))
+            XCTAssertFalse(engine.currentSnapshot.isChineseMode)
+            XCTAssertEqual(engine.currentSnapshot.mode, .hidden)
+        } else {
+            XCTFail("Expected prefix candidate '今天'")
+        }
+
+        // Toggle back to Chinese mode
+        XCTAssertEqual(engine.handle(.shiftTap), .handled)
+        XCTAssertTrue(engine.currentSnapshot.isChineseMode)
+
+        // 4. AI auto-recommendation candidate bar (`.nextPredict`) visible -> Shift dismisses panel and switches to English!
+        engine.nextPredictions = [Candidate(text: "测试", source: .llmNextPredict)]
+        engine.panelMode = .nextPredict
+        XCTAssertEqual(engine.currentSnapshot.mode, .nextPredict)
+        XCTAssertEqual(engine.handle(.shiftTap), .handled)
+        XCTAssertFalse(engine.currentSnapshot.isChineseMode, "Shift during .nextPredict must switch to English mode")
+        XCTAssertEqual(engine.currentSnapshot.mode, .hidden)
+        XCTAssertTrue(engine.currentSnapshot.candidates.isEmpty)
+
+        // 5. Shift again in English mode returns cleanly to Chinese mode
+        XCTAssertEqual(engine.handle(.shiftTap), .handled)
+        XCTAssertTrue(engine.currentSnapshot.isChineseMode)
+    }
+
+    func testModifierTapDetectorIgnoresShiftSelectionCapitalizationAndLongHold() {
+        let detector = ModifierTapDetector(maxTapDuration: 0.40, dedupWindow: 0.08)
+        let leftShift: UInt16 = 0x38
+        let rightShift: UInt16 = 0x3C
+        let leftCmd: UInt16 = 0x37
+
+        // 1. Clean quick standalone Shift tap -> triggers once
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: .shift, time: 10.00, eventTimestamp: 10.00))
+        XCTAssertEqual(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: [], time: 10.12, eventTimestamp: 10.12), leftShift)
+
+        // 2. Duplicate delivery of the exact same Shift tap (controller + global monitor) -> triggers ONLY once!
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: .shift, time: 11.00, eventTimestamp: 11.00))
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: .shift, time: 11.002, eventTimestamp: 11.00))
+        XCTAssertEqual(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: [], time: 11.10, eventTimestamp: 11.10), leftShift)
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: [], time: 11.102, eventTimestamp: 11.10))
+
+        // 3. Shift + letter (capitalization, e.g. Shift + A) -> NEVER triggers!
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: .shift, time: 12.00, eventTimestamp: 12.00))
+        detector.noteDisqualifyingActivity(at: 12.05) // 'A' keyDown
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: [], time: 12.12, eventTimestamp: 12.12))
+
+        // 4. Shift + Arrow / hardware keyDown seen ONLY via CGEventTap external timestamp -> NEVER triggers!
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: .shift, time: 13.00, eventTimestamp: 13.00))
+        XCTAssertNil(detector.handleFlagsChanged(
+            keyCode: leftShift,
+            activeModifiers: [],
+            time: 13.15,
+            eventTimestamp: 13.15,
+            externalDisqualifyingTime: 13.06 // Shift+LeftArrow observed by CGEventTap
+        ))
+
+        // 5. Shift + Mouse click / drag selection -> NEVER triggers!
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: .shift, time: 14.00, eventTimestamp: 14.00))
+        detector.noteDisqualifyingActivity(at: 14.08) // leftMouseDown / leftMouseDragged
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: [], time: 14.18, eventTimestamp: 14.18))
+
+        // 6. Releasing Shift while mouse button is still held down -> NEVER triggers!
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: .shift, time: 15.00, eventTimestamp: 15.00))
+        XCTAssertNil(detector.handleFlagsChanged(
+            keyCode: leftShift,
+            activeModifiers: [],
+            time: 15.10,
+            eventTimestamp: 15.10,
+            anyMouseButtonPressed: true
+        ))
+
+        // 7. Holding Shift longer than maxTapDuration (0.40s) while hesitating/selecting -> NEVER triggers!
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: .shift, time: 16.00, eventTimestamp: 16.00))
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: [], time: 16.45, eventTimestamp: 16.45))
+
+        // 8. Multi-modifier chords (Shift + Cmd, Left Shift + Right Shift) -> NEVER trigger!
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: .shift, time: 17.00, eventTimestamp: 17.00))
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftCmd, activeModifiers: [.shift, .command], time: 17.05, eventTimestamp: 17.05))
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftCmd, activeModifiers: .shift, time: 17.10, eventTimestamp: 17.10))
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: [], time: 17.15, eventTimestamp: 17.15))
+
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: .shift, time: 18.00, eventTimestamp: 18.00))
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: rightShift, activeModifiers: .shift, time: 18.04, eventTimestamp: 18.04))
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: [], time: 18.10, eventTimestamp: 18.10))
+
+        // 9. Typing a normal character right BEFORE tapping Shift (rollover) still allows intentional Shift tap!
+        detector.noteDisqualifyingActivity(at: 19.00) // previous letter 'o' keyDown
+        XCTAssertNil(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: .shift, time: 19.03, eventTimestamp: 19.03))
+        XCTAssertEqual(detector.handleFlagsChanged(keyCode: leftShift, activeModifiers: [], time: 19.12, eventTimestamp: 19.12), leftShift)
+
+        // 10. Double-Shift toggle semantics:
+        //     - Single Shift tap does NOT toggle
+        //     - Two consecutive Shift taps within 0.45s DO toggle
+        //     - Third immediate tap does NOT toggle back (starts fresh pair)
+        //     - Intervening key/mouse activity between two Shift taps cancels the double-tap
+        //     - Two slow Shift taps (> 0.45s apart) do NOT toggle
+        let d2 = ModifierTapDetector(maxTapDuration: 0.40, dedupWindow: 0.04, doubleTapInterval: 0.45)
+        func tapShift(_ code: UInt16, down: TimeInterval, up: TimeInterval) -> Bool {
+            _ = d2.handleFlagsChanged(keyCode: code, activeModifiers: .shift, time: down, eventTimestamp: down)
+            guard d2.handleFlagsChanged(keyCode: code, activeModifiers: [], time: up, eventTimestamp: up) != nil else {
+                return false
+            }
+            return d2.consumeDoubleShiftTap(at: up, eventTimestamp: up)
+        }
+        // Clean double-tap -> 1st false, 2nd true, 3rd false
+        XCTAssertFalse(tapShift(leftShift, down: 20.00, up: 20.06))
+        XCTAssertTrue(tapShift(leftShift, down: 20.11, up: 20.17))
+        XCTAssertFalse(tapShift(leftShift, down: 20.22, up: 20.28))
+
+        // Intervening keyDown breaks double-tap
+        d2.resetPending()
+        XCTAssertFalse(tapShift(leftShift, down: 21.00, up: 21.06))
+        d2.noteDisqualifyingActivity(at: 21.12, eventTimestamp: 21.12)
+        XCTAssertFalse(tapShift(leftShift, down: 21.18, up: 21.24))
+
+        // Too slow (> 0.45s) does NOT trigger
+        d2.resetPending()
+        XCTAssertFalse(tapShift(leftShift, down: 22.00, up: 22.06))
+        XCTAssertFalse(tapShift(leftShift, down: 22.55, up: 22.62))
+
+        // Left Shift + Right Shift rapid pair also works cleanly
+        d2.resetPending()
+        XCTAssertFalse(tapShift(leftShift, down: 23.00, up: 23.06))
+        XCTAssertTrue(tapShift(rightShift, down: 23.12, up: 23.18))
+
+        // 11. Standalone Option (⌥) single-tap detection (used for Chinese/English toggle)
+        //     while still ignoring Option+Arrow / Option+Letter / Option+Click / Cmd+Option / long hold:
+        let leftOption: UInt16 = 0x3A
+        let rightOption: UInt16 = 0x3D
+        let dOpt = ModifierTapDetector(maxTapDuration: 0.40, dedupWindow: 0.04)
+        XCTAssertNil(dOpt.handleFlagsChanged(keyCode: leftOption, activeModifiers: .option, time: 30.00, eventTimestamp: 30.00))
+        XCTAssertEqual(dOpt.handleFlagsChanged(keyCode: leftOption, activeModifiers: [], time: 30.10, eventTimestamp: 30.10), leftOption)
+        XCTAssertNil(dOpt.handleFlagsChanged(keyCode: rightOption, activeModifiers: .option, time: 31.00, eventTimestamp: 31.00))
+        XCTAssertEqual(dOpt.handleFlagsChanged(keyCode: rightOption, activeModifiers: [], time: 31.11, eventTimestamp: 31.11), rightOption)
+        // Option + Arrow / Backspace (hardware keyDown) -> ignored
+        XCTAssertNil(dOpt.handleFlagsChanged(keyCode: leftOption, activeModifiers: .option, time: 32.00, eventTimestamp: 32.00))
+        XCTAssertNil(dOpt.handleFlagsChanged(
+            keyCode: leftOption,
+            activeModifiers: [],
+            time: 32.15,
+            eventTimestamp: 32.15,
+            externalDisqualifyingTime: 32.06
+        ))
+        // Option + Cmd chord -> ignored
+        XCTAssertNil(dOpt.handleFlagsChanged(keyCode: leftOption, activeModifiers: .option, time: 33.00, eventTimestamp: 33.00))
+        XCTAssertNil(dOpt.handleFlagsChanged(keyCode: 0x37, activeModifiers: [.option, .command], time: 33.05, eventTimestamp: 33.05))
+        XCTAssertNil(dOpt.handleFlagsChanged(keyCode: leftOption, activeModifiers: [], time: 33.12, eventTimestamp: 33.12))
+        // Long hold Option (> 0.40s) -> ignored
+        XCTAssertNil(dOpt.handleFlagsChanged(keyCode: leftOption, activeModifiers: .option, time: 34.00, eventTimestamp: 34.00))
+        XCTAssertNil(dOpt.handleFlagsChanged(keyCode: leftOption, activeModifiers: [], time: 34.50, eventTimestamp: 34.50))
+
+        // 12. Double-Command (⌘ ⌘) toggle semantics:
+        //     - Single Command tap does NOT toggle
+        //     - Two consecutive Command taps (Left or Right) within 0.45s DO toggle once
+        //     - Triple Command tap does NOT immediately toggle back
+        //     - Cmd+C followed by Cmd+V NEVER triggers
+        //     - Intervening key/mouse activity between two Command taps cancels the double-tap
+        //     - Two slow Command taps (> 0.45s apart) do NOT toggle
+        let rightCmd: UInt16 = 0x36
+        let dCmd = ModifierTapDetector(maxTapDuration: 0.40, dedupWindow: 0.04, doubleTapInterval: 0.45)
+        func tapCmd(_ code: UInt16, down: TimeInterval, up: TimeInterval, extKey: TimeInterval = 0) -> Bool {
+            XCTAssertNil(dCmd.handleFlagsChanged(keyCode: code, activeModifiers: .command, time: down, eventTimestamp: down))
+            guard dCmd.handleFlagsChanged(
+                keyCode: code,
+                activeModifiers: [],
+                time: up,
+                eventTimestamp: up,
+                externalDisqualifyingTime: extKey
+            ) == code else {
+                return false
+            }
+            return dCmd.consumeDoubleCommandTap(at: up, eventTimestamp: up)
+        }
+        XCTAssertFalse(tapCmd(leftCmd, down: 40.00, up: 40.06))
+        XCTAssertTrue(tapCmd(leftCmd, down: 40.12, up: 40.18))
+        XCTAssertFalse(tapCmd(leftCmd, down: 40.23, up: 40.29))
+
+        // Cmd+C followed immediately by Cmd+V -> neither counts as standalone tap!
+        dCmd.resetPending()
+        XCTAssertFalse(tapCmd(leftCmd, down: 41.00, up: 41.10, extKey: 41.04))
+        XCTAssertFalse(tapCmd(leftCmd, down: 41.15, up: 41.25, extKey: 41.19))
+
+        // Intervening keyDown between two Command taps cancels double-tap
+        dCmd.resetPending()
+        XCTAssertFalse(tapCmd(leftCmd, down: 42.00, up: 42.06))
+        dCmd.noteDisqualifyingActivity(at: 42.12, eventTimestamp: 42.12)
+        XCTAssertFalse(tapCmd(leftCmd, down: 42.18, up: 42.24))
+
+        // Too slow (> 0.45s) does NOT trigger
+        dCmd.resetPending()
+        XCTAssertFalse(tapCmd(leftCmd, down: 43.00, up: 43.06))
+        XCTAssertFalse(tapCmd(leftCmd, down: 43.55, up: 43.62))
+
+        // Left Command + Right Command rapid pair also works cleanly
+        dCmd.resetPending()
+        XCTAssertFalse(tapCmd(leftCmd, down: 44.00, up: 44.06))
+        XCTAssertTrue(tapCmd(rightCmd, down: 44.12, up: 44.18))
+    }
+
+    func testExpandedLexiconCoversColloquialWordsAndIdioms() throws {
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let dbPath = projectRoot.appendingPathComponent("data/lexicon.sqlite").path
+        guard FileManager.default.fileExists(atPath: dbPath) else {
+            throw XCTSkip("lexicon.sqlite not present")
+        }
+
+        let store = LexiconStore(lexiconPath: dbPath, userDBPath: nil)
+        guard store.entryCount > 500_000 else {
+            throw XCTSkip("Expanded rime-ice lexicon not built yet")
+        }
+
+        var settings = SmartPinyinSettings()
+        settings.enableLLMPrediction = false
+        settings.enableNextInputPrediction = false
+        settings.scheme = .fullPinyin
+
+        let engine = InputEngine(lexicon: store, settings: settings, persistSettings: false)
+        engine.activateTask(id: "expanded_lexicon_test")
+
+        let fullPinyinCases: [(input: String, expected: String)] = [
+            ("daochi", "捯饬"),
+            ("tucao", "吐槽"),
+            ("kaopu", "靠谱"),
+            ("bailan", "摆烂"),
+            ("shekong", "社恐"),
+            ("hualongdianjing", "画龙点睛"),
+            ("hupenghuanyou", "呼朋唤友"),
+            ("shanbaganxiu", "善罢甘休"),
+            ("yaodingyaguan", "咬定牙关"),
+        ]
+
+        for (raw, expected) in fullPinyinCases {
+            for ch in raw {
+                _ = engine.handle(.character(String(ch)))
+            }
+            let top5 = engine.currentSnapshot.candidates.prefix(5).map(\.text)
+            XCTAssertEqual(top5.first, expected, "Expected '\(expected)' as #1 for '\(raw)', got \(top5)")
+            _ = engine.handle(.escape)
+        }
+
+        // Also verify Xiaohe Shuangpin for "捯饬" (`dcii` -> dao'chi)
+        engine.setScheme(.xiaohe)
+        for ch in "dcii" {
+            _ = engine.handle(.character(String(ch)))
+        }
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "捯饬")
+        _ = engine.handle(.escape)
+    }
+
+    func testMultiSyllableRollbackAndLLMMergeNeverBuriesDominantWord() throws {
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let dbPath = projectRoot.appendingPathComponent("data/lexicon.sqlite").path
+        guard FileManager.default.fileExists(atPath: dbPath) else {
+            throw XCTSkip("lexicon.sqlite not present")
+        }
+
+        let store = LexiconStore(lexiconPath: dbPath, userDBPath: nil)
+        var settings = SmartPinyinSettings()
+        settings.enableLLMPrediction = false
+        settings.enableNextInputPrediction = false
+        settings.scheme = .xiaohe
+
+        let engine = InputEngine(lexicon: store, settings: settings, persistSettings: false)
+        engine.activateTask(id: "yinwei_rank_test")
+
+        // 1. Fresh Xiaohe `ybww` -> `因为` must be #1 in offline base candidates
+        for ch in "ybww" { _ = engine.handle(.character(String(ch))) }
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "因为")
+        XCTAssertEqual(engine.handle(.space), .commit("因为"))
+
+        // 2. Simulate immediate Backspace rollback (30s temporary cooldown, non-permanent) + LLM callback
+        //    returning obscure `yin'wei` homophones (`引为`, `音位`, `淫威`, `隐位`, `吟味`).
+        //    `因为` (base freq 900,000) MUST remain #1 instead of being banished behind them to #6!
+        _ = engine.handle(.backspace)
+        for ch in "ybww" { _ = engine.handle(.character(String(ch))) }
+        let simulatedLLM: [LLMClient.PredictedItem] = [
+            LLMClient.PredictedItem(text: "因为", pinyin: "yin'wei", score: 12.0, source: "llm_reranked", consumedSyllables: 2, annotation: nil),
+            LLMClient.PredictedItem(text: "引为", pinyin: "yin'wei", score: 8.5, source: "llm_reranked", consumedSyllables: 2, annotation: nil),
+            LLMClient.PredictedItem(text: "音位", pinyin: "yin'wei", score: 8.1, source: "llm_reranked", consumedSyllables: 2, annotation: nil),
+            LLMClient.PredictedItem(text: "淫威", pinyin: "yin'wei", score: 7.9, source: "llm_reranked", consumedSyllables: 2, annotation: nil),
+            LLMClient.PredictedItem(text: "隐位", pinyin: "yin'wei", score: 7.2, source: "llm_reranked", consumedSyllables: 2, annotation: nil),
+            LLMClient.PredictedItem(text: "吟味", pinyin: "yin'wei", score: 7.1, source: "llm_reranked", consumedSyllables: 2, annotation: nil),
+        ]
+        engine.mergeLLMCandidates(
+            simulatedLLM,
+            rawInputLength: engine.rawInput.count,
+            primarySpans: engine.currentSegmentations.first?.spans ?? []
+        )
+        let mergedTop6 = engine.mergedCandidates.prefix(6).map(\.text)
+        XCTAssertEqual(
+            mergedTop6.first,
+            "因为",
+            "Temporarily rolled-back dominant word '因为' must stay #1 ahead of obscure homophones, got \(mergedTop6)"
+        )
+        _ = engine.handle(.escape)
+    }
+
+    func testAIRecommendationsOccupyQuarterQuotaOnFrontPages() throws {
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let dbPath = projectRoot.appendingPathComponent("data/lexicon.sqlite").path
+        guard FileManager.default.fileExists(atPath: dbPath) else {
+            throw XCTSkip("lexicon.sqlite not present")
+        }
+
+        let store = LexiconStore(lexiconPath: dbPath, userDBPath: nil)
+        var settings = SmartPinyinSettings()
+        settings.enableLLMPrediction = false
+        settings.enableNextInputPrediction = false
+        settings.pageSize = 5
+        settings.scheme = .fullPinyin
+
+        let engine = InputEngine(lexicon: store, settings: settings, persistSettings: false)
+        engine.activateTask(id: "ai_quota_test")
+
+        // 1. Multi-syllable input with MANY offline phrases (`shijian` has dozens of phrases in 1M-word lexicon):
+        //    AI-generated continuations (`时间安排`, `时间节点`, `时间管理`) must appear at slot #4 (idx 3),
+        //    slot #8 (idx 7), and slot #12 (idx 11) — i.e., ~1/4 of the front window — NOT buried after all offline phrases!
+        for ch in "shijian" { _ = engine.handle(.character(String(ch))) }
+        XCTAssertGreaterThan(engine.baseCandidates.filter { $0.consumedSyllables == 2 }.count, 10)
+
+        let multiLLM: [LLMClient.PredictedItem] = [
+            LLMClient.PredictedItem(text: "时间", pinyin: "shi'jian", score: 12.5, source: "llm_reranked", consumedSyllables: 2, annotation: "AI"),
+            LLMClient.PredictedItem(text: "时间安排", pinyin: "shi'jian'an'pai", score: 11.4, source: "llm_generated", consumedSyllables: 2, annotation: "AI推荐"),
+            LLMClient.PredictedItem(text: "事件", pinyin: "shi'jian", score: 11.2, source: "llm_reranked", consumedSyllables: 2, annotation: nil),
+            LLMClient.PredictedItem(text: "实践", pinyin: "shi'jian", score: 11.0, source: "llm_reranked", consumedSyllables: 2, annotation: nil),
+            LLMClient.PredictedItem(text: "时间节点", pinyin: "shi'jian'jie'dian", score: 10.8, source: "llm_generated", consumedSyllables: 2, annotation: "AI推荐"),
+            LLMClient.PredictedItem(text: "时间管理", pinyin: "shi'jian'guan'li", score: 10.5, source: "llm_generated", consumedSyllables: 2, annotation: "AI推荐"),
+        ]
+        engine.mergeLLMCandidates(
+            multiLLM,
+            rawInputLength: engine.rawInput.count,
+            primarySpans: engine.currentSegmentations.first?.spans ?? []
+        )
+        let top12 = Array(engine.mergedCandidates.prefix(12))
+        XCTAssertEqual(top12[0].text, "时间", "Position #1 must remain exact-length Chinese word")
+        XCTAssertEqual(top12[3].text, "时间安排", "Slot #4 (Page 1) must surface the top AI推荐 continuation, got \(top12.map(\.text))")
+        XCTAssertEqual(top12[3].annotation, "AI推荐")
+        XCTAssertEqual(top12[7].text, "时间节点", "Slot #8 (Page 2) must surface the 2nd AI推荐 continuation, got \(top12.map(\.text))")
+        XCTAssertEqual(top12[11].text, "时间管理", "Slot #12 (Page 3) must surface the 3rd AI推荐 continuation, got \(top12.map(\.text))")
+        // Ordinary llm_reranked items without explicit AI annotation must NOT get spammed with a fake "AI" badge
+        XCTAssertNil(top12[1].annotation, "Ordinary reranked word '事件' should not receive a default 'AI' badge")
+        _ = engine.handle(.escape)
+
+        // 2. Single-syllable incomplete initial (`h`): Chinese AI推荐 (`会议`) must win Page-1 slot #4 ahead of
+        //    generic English words, AND LLM contextual rerank (`会`) must lead ahead of static `和`!
+        engine.setScheme(.xiaohe)
+        _ = engine.handle(.character("h"))
+        let singleLLM: [LLMClient.PredictedItem] = [
+            LLMClient.PredictedItem(text: "会", pinyin: "hui", score: 12.6, source: "llm_reranked", consumedSyllables: 1, annotation: "AI"),
+            LLMClient.PredictedItem(text: "hello", pinyin: "hello", score: 10.0, source: "llm_english", consumedSyllables: 1, annotation: "AI·EN"),
+            LLMClient.PredictedItem(text: "会议", pinyin: "hui'yi", score: 11.8, source: "llm_generated", consumedSyllables: 1, annotation: "AI推荐"),
+            LLMClient.PredictedItem(text: "和", pinyin: "he", score: 11.5, source: "llm_reranked", consumedSyllables: 1, annotation: nil),
+            LLMClient.PredictedItem(text: "好", pinyin: "hao", score: 11.3, source: "llm_reranked", consumedSyllables: 1, annotation: nil),
+        ]
+        engine.mergeLLMCandidates(
+            singleLLM,
+            rawInputLength: engine.rawInput.count,
+            primarySpans: engine.currentSegmentations.first?.spans ?? []
+        )
+        let page1 = Array(engine.mergedCandidates.prefix(5))
+        XCTAssertEqual(page1[0].text, "会", "Incomplete 1-letter 'h' should honor LLM contextual rerank '会' at #1, got \(page1.map(\.text))")
+        XCTAssertEqual(page1[3].text, "会议", "Page-1 slot #4 should prioritize Chinese AI推荐 '会议' over English 'hello', got \(page1.map(\.text))")
+        _ = engine.handle(.escape)
+    }
+
+    func testEnglishModeContextAwareCapitalization() {
+        var settings = SmartPinyinSettings()
+        settings.enableLLMPrediction = false
+        settings.enableNextInputPrediction = false
+        settings.scheme = .xiaohe
+
+        let engine = InputEngine(
+            lexicon: LexiconStore(userDBPath: nil),
+            contextStore: TaskContextStore(),
+            settings: settings,
+            persistSettings: false
+        )
+        engine.activateTask(id: "en_casing_test")
+        engine.setChineseMode(false)
+
+        // 1. All lowercase input MUST produce strictly lowercase candidates (even for `Cache`, `Memory`, `API`, `BE`, `macOS`, `Google`, `The`)!
+        engine.syncSurroundingPrefix("we should clear the ")
+        for ch in "cac" { _ = engine.handle(.character(String(ch))) }
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "cache")
+        let midSentenceLLM: [LLMClient.PredictedItem] = [
+            LLMClient.PredictedItem(text: "Cache", pinyin: "cache", score: 12.0, source: "llm_english", consumedSyllables: 1, annotation: "AI·EN"),
+            LLMClient.PredictedItem(text: "Caching", pinyin: "caching", score: 10.5, source: "llm_english", consumedSyllables: 1, annotation: "AI·EN"),
+        ]
+        engine.mergeLLMCandidates(midSentenceLLM, rawInputLength: 3, primarySpans: [])
+        XCTAssertEqual(engine.mergedCandidates.first?.text, "cache")
+        XCTAssertEqual(engine.mergedCandidates.dropFirst().first?.text, "caching")
+        _ = engine.handle(.escape)
+
+        // 2. Even after sentence-ending punctuation (`. ` / `! ` / `。`), lowercase input stays lowercase!
+        engine.syncSurroundingPrefix("It works well. ")
+        for ch in "cac" { _ = engine.handle(.character(String(ch))) }
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "cache")
+        _ = engine.handle(.escape)
+
+        engine.syncSurroundingPrefix("Done! ")
+        _ = engine.handle(.character("i"))
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "i")
+        _ = engine.handle(.escape)
+
+        // 3. Lowercase acronyms/brands (`api`, `be`, `mac`, `google`) stay lowercase when user did not type uppercase
+        engine.syncSurroundingPrefix("call the ")
+        for ch in "api" { _ = engine.handle(.character(String(ch))) }
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "api")
+        _ = engine.handle(.escape)
+
+        for ch in "mac" { _ = engine.handle(.character(String(ch))) }
+        XCTAssertTrue(engine.currentSnapshot.candidates.map(\.text).contains("macos"))
+        _ = engine.handle(.escape)
+
+        XCTAssertEqual(InputEngine.applyEnglishCasing("BE", rawInput: "be"), "be")
+        XCTAssertEqual(InputEngine.applyEnglishCasing("Google", rawInput: "goo"), "google")
+        XCTAssertEqual(InputEngine.applyEnglishCasing("Memory", rawInput: "mem"), "memory")
+        XCTAssertEqual(InputEngine.applyEnglishCasing("The", rawInput: "the"), "the")
+
+        // 4. Explicit uppercase typed by user IS always preserved (`Cac` -> `Cache`, `API` -> `API`, `macO` -> `macOS`, `BE` -> `BE`)
+        for ch in "Cac" { _ = engine.handle(.character(String(ch))) }
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "Cache")
+        _ = engine.handle(.escape)
+
+        XCTAssertEqual(InputEngine.applyEnglishCasing("api", rawInput: "API"), "API")
+        XCTAssertEqual(InputEngine.applyEnglishCasing("be", rawInput: "BE"), "BE")
+        XCTAssertEqual(InputEngine.applyEnglishCasing("macOS", rawInput: "macO"), "macOS")
+        XCTAssertEqual(InputEngine.applyEnglishCasing("the", rawInput: "The"), "The")
+
+        // 5. Earlier sentence starting with "The ..." (or chat background ending in "？") must NEVER hijack
+        //    mid-sentence lowercase "the" into capitalized "The" as a `任务词`!
+        engine.clearCurrentTaskContext()
+        engine.applyWindowContext(WindowContextSnapshot(
+            bundleId: "en_casing_test",
+            isSecureInput: false,
+            focusedInputPrefix: nil,
+            chatBackgroundContext: "[Chat] The server is ready. Did you check it?",
+            windowTitle: "Chat"
+        ))
+        engine.syncSurroundingPrefix("The previous sentence ended. Now I check ")
+        for ch in "the" { _ = engine.handle(.character(String(ch))) }
+        XCTAssertEqual(
+            engine.currentSnapshot.candidates.first?.text,
+            "the",
+            "Mid-sentence lowercase 'the' must NOT be hijacked by earlier sentence-start 'The', got \(engine.currentSnapshot.candidates.prefix(5).map(\.text))"
+        )
+        // Even if LLM sends "The" tagged as `任务词`, mergeLLMCandidates must normalize ordinary word to "the"!
+        engine.mergeLLMCandidates(
+            [LLMClient.PredictedItem(text: "The", pinyin: "the", score: 13.0, source: "llm_english", consumedSyllables: 1, annotation: "任务词")],
+            rawInputLength: 3,
+            primarySpans: []
+        )
+        XCTAssertEqual(engine.mergedCandidates.first?.text, "the")
+        _ = engine.handle(.escape)
+    }
+
+    func testEnglishModeContinuousNextWordRecommendationWithAutoSpacing() {
+        var settings = SmartPinyinSettings()
+        settings.enableLLMPrediction = false
+        settings.enableNextInputPrediction = true
+        settings.autoSpaceBetweenZhAndEn = true
+
+        let engine = InputEngine(
+            lexicon: LexiconStore(userDBPath: nil),
+            contextStore: TaskContextStore(),
+            settings: settings,
+            persistSettings: false
+        )
+        engine.activateTask(id: "en_continuous_next_test")
+        engine.setChineseMode(false)
+
+        // 1. In English mode, Space-committed words ending in a trailing space MUST trigger next-word AI prediction,
+        //    while bare spaces, newlines, and punctuation must NOT!
+        XCTAssertTrue(engine.shouldTriggerNextPrediction(after: "hello "))
+        XCTAssertTrue(engine.shouldTriggerNextPrediction(after: " Docker "))
+        XCTAssertFalse(engine.shouldTriggerNextPrediction(after: " "))
+        XCTAssertFalse(engine.shouldTriggerNextPrediction(after: "hello, "))
+        XCTAssertFalse(engine.shouldTriggerNextPrediction(after: "hello."))
+        XCTAssertFalse(engine.shouldTriggerNextPrediction(after: "\n"))
+
+        // In Chinese mode, trailing space still suppresses next-word popup
+        engine.setChineseMode(true)
+        XCTAssertFalse(engine.shouldTriggerNextPrediction(after: "你好 "))
+        XCTAssertTrue(engine.shouldTriggerNextPrediction(after: "你好"))
+
+        // 2. Chaining English next-word AI recommendations via acceptRecommend / number key:
+        //    each accepted word outputs `word + " "` with ZERO double spaces!
+        engine.setChineseMode(false)
+        _ = engine.handle(.character("I"))
+        XCTAssertEqual(engine.handle(.space), .commit("I "))
+
+        engine.nextPredictions = [
+            Candidate(text: "want", pinyin: "want", source: .llmEnglish, annotation: "AI·EN"),
+            Candidate(text: "think", pinyin: "think", source: .llmEnglish, annotation: "AI·EN"),
+        ]
+        engine.panelMode = .nextPredict
+        engine.selectedIndex = 0
+        XCTAssertEqual(engine.handle(.acceptRecommend), .commit("want "))
+
+        engine.nextPredictions = [
+            Candidate(text: "to", pinyin: "to", source: .llmEnglish, annotation: "AI·EN"),
+            Candidate(text: "a", pinyin: "a", source: .llmEnglish, annotation: "AI·EN"),
+        ]
+        engine.panelMode = .nextPredict
+        engine.selectedIndex = 0
+        XCTAssertEqual(engine.handle(.character("1")), .commit("to "))
+
+        engine.nextPredictions = [
+            Candidate(text: "build", pinyin: "build", source: .llmEnglish, annotation: "AI·EN"),
+        ]
+        engine.panelMode = .nextPredict
+        engine.selectedIndex = 0
+        XCTAssertEqual(engine.handle(.acceptRecommend), .commit("build "))
+
+        XCTAssertEqual(engine.contextStore.currentContextText(), "I want to build ")
+    }
+
+    func testMultiSyllableSurfacesSubPhrasesAlongsideFullSentence() throws {
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let dbPath = projectRoot.appendingPathComponent("data/lexicon.sqlite").path
+        guard FileManager.default.fileExists(atPath: dbPath) else {
+            throw XCTSkip("lexicon.sqlite not present")
+        }
+
+        let store = LexiconStore(lexiconPath: dbPath, userDBPath: nil)
+        var settings = SmartPinyinSettings()
+        settings.enableLLMPrediction = false
+        settings.enableNextInputPrediction = false
+        settings.pageSize = 5
+        settings.scheme = .xiaohe
+
+        let engine = InputEngine(lexicon: store, settings: settings, persistSettings: false)
+        engine.activateTask(id: "subphrase_test")
+
+        // 1. Xiaohe `buyciifj` (`bu'yao'chi'fan`): full sentence `不要吃饭` stays #1,
+        //    AND sub-phrase `不要` appears immediately on Page 1 (not buried behind 15+ single chars!)
+        for ch in "buyciifj" { _ = engine.handle(.character(String(ch))) }
+        let offlinePage1 = engine.currentSnapshot.visibleCandidates.map(\.text)
+        XCTAssertEqual(offlinePage1.first, "不要吃饭", "Full sentence must remain #1, got \(offlinePage1)")
+        XCTAssertTrue(offlinePage1.contains("不要"), "Sub-phrase '不要' must appear on Page 1, got \(offlinePage1)")
+
+        // 2. After LLM merge callback, `不要` must STILL remain on Page 1 alongside `不要吃饭`!
+        let simulatedLLM: [LLMClient.PredictedItem] = [
+            LLMClient.PredictedItem(text: "不要吃饭", pinyin: "bu'yao'chi'fan", score: 11.5, source: "llm_reranked", consumedSyllables: 4, annotation: "AI"),
+            LLMClient.PredictedItem(text: "不要", pinyin: "bu'yao", score: 10.8, source: "llm_reranked", consumedSyllables: 2, annotation: nil),
+            LLMClient.PredictedItem(text: "不", pinyin: "bu", score: 9.5, source: "llm_reranked", consumedSyllables: 1, annotation: nil),
+        ]
+        engine.mergeLLMCandidates(
+            simulatedLLM,
+            rawInputLength: engine.rawInput.count,
+            primarySpans: engine.currentSegmentations.first?.spans ?? []
+        )
+        let mergedPage1 = engine.currentSnapshot.visibleCandidates.map(\.text)
+        XCTAssertEqual(mergedPage1.first, "不要吃饭", "Full sentence must remain #1 after LLM merge, got \(mergedPage1)")
+        XCTAssertTrue(mergedPage1.contains("不要"), "Sub-phrase '不要' must stay on Page 1 after LLM merge, got \(mergedPage1)")
+
+        // 3. Selecting `不要` from Page 1 commits it to `committedPrefix` and keeps `iifj` (`chi'fan`) composing!
+        let buYaoOffset = mergedPage1.firstIndex(of: "不要")!
+        XCTAssertEqual(engine.selectCandidateOnCurrentPage(pageOffset: buYaoOffset), .handled)
+        XCTAssertEqual(engine.currentSnapshot.committedPrefix, "不要")
+        XCTAssertEqual(engine.currentSnapshot.rawInput, "iifj")
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "吃饭")
+        XCTAssertEqual(engine.handle(.space), .commit("不要吃饭"))
+    }
+
+    func testEnglishModePrioritizesShortestMatchingWords() throws {
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let dbPath = projectRoot.appendingPathComponent("data/lexicon.sqlite").path
+        guard FileManager.default.fileExists(atPath: dbPath) else {
+            throw XCTSkip("lexicon.sqlite not present")
+        }
+
+        let store = LexiconStore(lexiconPath: dbPath, userDBPath: nil)
+        var settings = SmartPinyinSettings()
+        settings.enableLLMPrediction = false
+        settings.enableNextInputPrediction = false
+        settings.scheme = .xiaohe
+
+        let engine = InputEngine(lexicon: store, settings: settings, persistSettings: false)
+        engine.activateTask(id: "en_short_first_test")
+        engine.setChineseMode(false)
+
+        // 1. `ca`: short common words (`can`/`car`/`case`/`call`) must outrank long `callback`
+        for ch in "ca" { _ = engine.handle(.character(String(ch))) }
+        let caCands = engine.currentSnapshot.candidates.map(\.text)
+        let idxCan = caCands.firstIndex(of: "can") ?? Int.max
+        let idxCallback = caCands.firstIndex(of: "callback") ?? Int.max
+        XCTAssertLessThan(idxCan, idxCallback, "Expected short 'can' ahead of long 'callback', got \(caCands.prefix(8))")
+        _ = engine.handle(.escape)
+
+        // 2. `pa`: short common words (`page`/`pass`/`path`) must outrank long `password`/`package`
+        for ch in "pa" { _ = engine.handle(.character(String(ch))) }
+        let paCands = engine.currentSnapshot.candidates.map(\.text)
+        let idxPass = paCands.firstIndex(of: "pass") ?? Int.max
+        let idxPassword = paCands.firstIndex(of: "password") ?? Int.max
+        XCTAssertLessThan(idxPass, idxPassword, "Expected short 'pass' ahead of long 'password', got \(paCands.prefix(8))")
+        _ = engine.handle(.escape)
+
+        // 3. `co`: short `code`/`cool`/`copy` must outrank longer `context`/`commit`
+        for ch in "co" { _ = engine.handle(.character(String(ch))) }
+        let coCands = engine.currentSnapshot.candidates.map(\.text)
+        let idxCode = coCands.firstIndex(of: "code") ?? Int.max
+        let idxContext = coCands.firstIndex(of: "context") ?? Int.max
+        XCTAssertLessThan(idxCode, idxContext, "Expected short 'code' ahead of longer 'context', got \(coCands.prefix(8))")
+        _ = engine.handle(.escape)
+
+        // 4. Complete word `be` MUST be #1 (lowercase `be`, never `BE` or `before`), even when LLM ranks `before` higher!
+        for ch in "be" { _ = engine.handle(.character(String(ch))) }
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "be")
+        engine.mergeLLMCandidates(
+            [
+                LLMClient.PredictedItem(text: "before", pinyin: "before", score: 13.5, source: "llm_english", consumedSyllables: 1, annotation: "AI·EN"),
+                LLMClient.PredictedItem(text: "because", pinyin: "because", score: 12.8, source: "llm_english", consumedSyllables: 1, annotation: "AI·EN"),
+                LLMClient.PredictedItem(text: "BE", pinyin: "be", score: 9.0, source: "llm_english", consumedSyllables: 1, annotation: nil),
+            ],
+            rawInputLength: 2,
+            primarySpans: []
+        )
+        XCTAssertEqual(
+            engine.mergedCandidates.first?.text,
+            "be",
+            "Exact complete word 'be' must always stay #1 ahead of 'before', got \(engine.mergedCandidates.prefix(5).map(\.text))"
+        )
+        _ = engine.handle(.escape)
     }
 }

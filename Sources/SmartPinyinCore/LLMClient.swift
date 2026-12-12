@@ -194,6 +194,7 @@ public final class LLMClient: @unchecked Sendable {
         taskId: String,
         context: String,
         maxResults: Int = 6,
+        englishMode: Bool = false,
         timeoutSec: Double = 0.85
     ) async -> PredictNextResponse? {
         let ticket = nextPredictTicket()
@@ -202,6 +203,7 @@ public final class LLMClient: @unchecked Sendable {
             "task_id": taskId,
             "context": context,
             "max_results": maxResults,
+            "english_mode": englishMode,
         ]
         guard let data = await sendRequest(
             payload,

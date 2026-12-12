@@ -77,6 +77,7 @@ class SmartPinyinDaemon:
                 task_id=str(req.get("task_id", "default")),
                 context=str(req.get("context", "")),
                 max_results=int(req.get("max_results", 6)),
+                english_mode=bool(req.get("english_mode", False)),
             )
 
         if action == "warm_context":

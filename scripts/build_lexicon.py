@@ -2,10 +2,12 @@
 """Build a production-grade offline Chinese + English SQLite lexicon (`data/lexicon.sqlite`).
 
 Sources (100% local/open-source, baked offline into SQLite at build time):
-1. `jieba` built-in Chinese word frequency corpus (~349k entries, filtered to clean CJK words).
-2. `pypinyin` accurate phrase-level Pinyin + single-character heteronym (多音字) database.
-3. Curated modern Chinese computing / AI / daily vocabulary boost list.
-4. Offline English vocabulary extracted from Qwen2.5's local BPE vocabulary (`vocab.json`),
+1. `rime-ice` (雾凇拼音) open-source Chinese dictionaries in `data/rime_ice/`
+   (`base.dict.yaml`, `ext.dict.yaml`, `others.dict.yaml`: ~880k modern phrases, idioms & colloquial words).
+2. `jieba` full built-in Chinese word frequency corpus (~337k multi-char CJK words, no 120k truncation).
+3. `pypinyin` phrase dictionary (`phrases_dict`, ~47k proofread phrases/idioms) + single-character heteronyms.
+4. Curated modern Chinese computing / AI / daily vocabulary boost list.
+5. Offline English vocabulary extracted from Qwen2.5's local BPE vocabulary (`vocab.json`),
    macOS `/usr/share/dict/words`, and curated software engineering / AI / macOS terminology.
 
 Once generated, `data/lexicon.sqlite` is 100% self-contained and offline.
@@ -14,15 +16,17 @@ Once generated, `data/lexicon.sqlite` is 100% self-contained and offline.
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 import sys
 import time
+import unicodedata
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
 import jieba
-from pypinyin import Style, lazy_pinyin, pinyin as pypinyin_full
+from pypinyin import Style, lazy_pinyin, phrases_dict as pypinyin_phrases_mod, pinyin as pypinyin_full
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "llm_engine"))
 from pinyin_index import normalize_syllable  # noqa: E402
@@ -519,7 +523,51 @@ def all_gb2312_chars() -> Set[str]:
     return chars
 
 
-def build_lexicon(output_path: Path, max_words: int = 120000) -> None:
+def _calibrate_rime_base_freq(raw_freq: int) -> int:
+    """Calibrate rime-ice base.dict.yaml frequencies onto jieba's natural multi-char scale [10 .. 85_000].
+    In rime-ice, common phrases sit ~8x higher than jieba (around 500k, with rare outliers up to 19M).
+    Dividing by 8 and smoothly capping >500k outliers into [62.5k .. 85k] keeps all frequency thresholds
+    (Viterbi corpusMass, personal-history boost, and MODERN_BOOST_WORDS >= 650k) in clean alignment."""
+    if raw_freq <= 0:
+        return 10
+    if raw_freq <= 500_000:
+        return max(10, raw_freq // 8)
+    extra = int(22_500 * min(1.0, math.log10(raw_freq / 500_000.0) / 1.6))
+    return 62_500 + extra
+
+
+def _iter_rime_dict_entries(yaml_path: Path, default_freq: int) -> List[Tuple[str, List[str], int]]:
+    """Parse a Rime `.dict.yaml` table (`word<TAB>pinyin[<TAB>freq]`) into clean 2..8 char CJK entries."""
+    if not yaml_path.exists():
+        return []
+    parsed: List[Tuple[str, List[str], int]] = []
+    in_body = False
+    with yaml_path.open("r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.rstrip("\r\n")
+            if not in_body:
+                if line.strip() == "...":
+                    in_body = True
+                continue
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            word = parts[0].strip()
+            if not (2 <= len(word) <= 8) or not CJK_RE.match(word):
+                continue
+            syls = parts[1].strip().split()
+            if len(syls) != len(word):
+                continue
+            freq = default_freq
+            if len(parts) >= 3 and parts[2].strip().isdigit():
+                freq = int(parts[2].strip())
+            parsed.append((word, syls, freq))
+    return parsed
+
+
+def build_lexicon(output_path: Path, max_words: int = 350000) -> None:
     t0 = time.time()
     root_dir = Path(__file__).resolve().parent.parent
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -587,6 +635,52 @@ def build_lexicon(output_path: Path, max_words: int = 120000) -> None:
     for word, py_key, freq in MODERN_BOOST_WORDS:
         syls = py_key.split("'")
         add_entry(word, syls, freq)
+
+    # 1b. Merge open-source `rime-ice` (雾凇拼音) Chinese phrase, idiom & colloquial dictionaries
+    rime_dir = root_dir / "data" / "rime_ice"
+    if rime_dir.is_dir():
+        base_items = _iter_rime_dict_entries(rime_dir / "base.dict.yaml", default_freq=500)
+        for word, syls, raw_freq in base_items:
+            add_entry(word, syls, _calibrate_rime_base_freq(raw_freq))
+
+        ext_items = _iter_rime_dict_entries(rime_dir / "ext.dict.yaml", default_freq=100)
+        for word, syls, raw_freq in ext_items:
+            add_entry(word, syls, min(max(raw_freq // 4, 15), 30))
+
+        other_items = _iter_rime_dict_entries(rime_dir / "others.dict.yaml", default_freq=800)
+        for word, syls, raw_freq in other_items:
+            add_entry(word, syls, min(max(raw_freq // 8, 60), 250))
+
+        print(
+            f"[lexicon] Merged rime-ice dictionaries from {rime_dir}: "
+            f"base={len(base_items):,}, ext={len(ext_items):,}, others={len(other_items):,}."
+        )
+    else:
+        print(f"[lexicon] Note: {rime_dir} not found; building without rime-ice extended dictionaries.")
+
+    # 1c. Merge `pypinyin` built-in proofread phrase/idiom dictionary (~47k entries)
+    pypinyin_added = 0
+    for word, py_lists in pypinyin_phrases_mod.phrases_dict.items():
+        if not (2 <= len(word) <= 8) or not CJK_RE.match(word):
+            continue
+        if len(py_lists) != len(word):
+            continue
+        # pypinyin phrases_dict stores toned pinyin strings like [['nǐ'], ['hǎo']] — strip tone diacritics via NFD
+        flat = []
+        for p in py_lists:
+            if not p:
+                flat = []
+                break
+            s = p[0]
+            s = s.replace("ü", "v").replace("ǖ", "v").replace("ǘ", "v").replace("ǚ", "v").replace("ǜ", "v")
+            s_clean = "".join(ch for ch in unicodedata.normalize("NFD", s) if unicodedata.category(ch) != "Mn")
+            flat.append(s_clean)
+        if len(flat) == len(word):
+            before = len(entries)
+            add_entry(word, flat, 25)
+            if len(entries) > before:
+                pypinyin_added += 1
+    print(f"[lexicon] Merged {pypinyin_added:,} additional phrases/idioms from pypinyin.phrases_dict.")
 
     # 2. Index GB2312 + FULL CJK Unified Ideographs (U+4E00–U+9FFF) + Extension A (U+3400–U+4DBF)
     #    so rare/low-frequency characters remain typeable (previously ~9k Unified chars were missing).

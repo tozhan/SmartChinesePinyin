@@ -278,7 +278,7 @@ public struct SogouStatusBarView: View {
     }
 
     private var palette: SogouPalette {
-        SogouPalette.palette(for: viewModel.settings.theme)
+        SogouPalette.palette(for: viewModel.settings.theme, isChineseMode: snap.isChineseMode)
     }
 
     private var snap: InputStateSnapshot {
@@ -302,14 +302,16 @@ public struct SogouStatusBarView: View {
                     Circle()
                         .fill(
                             LinearGradient(
-                                colors: [palette.accent, palette.aiBadgeText],
+                                colors: snap.isChineseMode
+                                    ? [palette.accent, palette.aiBadgeText]
+                                    : [palette.accent, Color(red: 0.04, green: 0.44, blue: 0.46)],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
                         )
                         .frame(width: 24, height: 24)
-                    Text("智")
-                        .font(.system(size: 12.5, weight: .bold))
+                    Text(snap.isChineseMode ? "智" : "En")
+                        .font(.system(size: snap.isChineseMode ? 12.5 : 11, weight: .bold, design: .rounded))
                         .foregroundColor(.white)
                 }
             }
@@ -322,8 +324,8 @@ public struct SogouStatusBarView: View {
                 // 中 / En toggle
                 statusButton(
                     label: snap.isChineseMode ? "中" : "En",
-                    isActive: snap.isChineseMode,
-                    tooltip: "切换中英文（Shift）"
+                    isActive: true,
+                    tooltip: "切换中英文（双击 ⌘）"
                 ) {
                     viewModel.onToggleChinese?()
                 }
@@ -436,7 +438,8 @@ public struct SogouStatusBarView: View {
                 cornerRadius: 20,
                 palette: palette,
                 useFrostedGlass: viewModel.settings.useFrostedGlass,
-                borderOpacity: 0.85
+                borderOpacity: snap.isChineseMode ? 0.85 : 0.95,
+                borderLineWidth: snap.isChineseMode ? 1.0 : 1.35
             )
         )
         .shadow(color: palette.shadowColor, radius: 9, x: 0, y: 3)

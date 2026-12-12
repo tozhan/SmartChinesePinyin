@@ -679,7 +679,7 @@ public final class LexiconStore: @unchecked Sendable {
             sqlite3_clear_bindings(stmt)
             sqlite3_bind_text(stmt, 1, low, -1, SQLITE_TRANSIENT)
             sqlite3_bind_text(stmt, 2, upper, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_int(stmt, 3, Int32(limit * 2 + userCounts.count))
+            sqlite3_bind_int(stmt, 3, Int32(max(limit * 4, 60) + userCounts.count))
             while sqlite3_step(stmt) == SQLITE_ROW {
                 if let wPtr = sqlite3_column_text(stmt, 0),
                    let lPtr = sqlite3_column_text(stmt, 1) {
@@ -717,12 +717,19 @@ public final class LexiconStore: @unchecked Sendable {
             ))
         }
 
-        // Keep exact matches first, then higher frequency (with probationary entries demoted below normal matches)
+        // Keep exact matches first, then favor shorter matching words blended with frequency & personal history
+        // (e.g. `can`/`case`/`call` before `callback`, `pass`/`page`/`path` before `password`/`package`).
         results.sort { a, b in
             let aExact = (a.pinyin == low) && !a.isNovelProbationary
             let bExact = (b.pinyin == low) && !b.isNovelProbationary
             if aExact != bExact { return aExact }
             if a.isNovelProbationary != b.isNovelProbationary { return !a.isNovelProbationary }
+            let aExtra = Double(max(0, a.pinyin.count - low.count))
+            let bExtra = Double(max(0, b.pinyin.count - low.count))
+            let aRank = log10(max(1.0, a.freq)) + (a.isUserWord ? 0.65 : 0.0) - aExtra * 0.32
+            let bRank = log10(max(1.0, b.freq)) + (b.isUserWord ? 0.65 : 0.0) - bExtra * 0.32
+            if abs(aRank - bRank) > 0.001 { return aRank > bRank }
+            if a.pinyin.count != b.pinyin.count { return a.pinyin.count < b.pinyin.count }
             return a.freq > b.freq
         }
 
@@ -1222,12 +1229,44 @@ public final class LexiconStore: @unchecked Sendable {
             }
             exactLeaders.sort { $0.score > $1.score }
 
+            // Collect sub-phrase prefixes (length n-1 down to 2) sorted by frequency + length score
+            // so multi-syllable inputs (e.g. Xiaohe `buyciifj` -> `不要吃饭`) keep the full-sentence
+            // recommendation at #1 while surfacing high-frequency sub-phrases (`不要`, `不要吃`) right on Page 1!
+            var prefixCandidates: [Candidate] = []
+            let spans = primary.spans
+            if spans.count >= 3 {
+                let maxPrefixLen = min(spans.count - 1, 6)
+                for prefixLen in stride(from: maxPrefixLen, through: 2, by: -1) {
+                    let subSpans = Array(spans[0..<prefixLen])
+                    let consumedLen = subSpans.last?.end ?? 0
+                    let entries = lookupFlexible(spans: subSpans, limit: 12, unprioritizedWords: unprioritizedWords)
+                    for e in entries where !e.isNovelProbationary {
+                        let score = log10(max(1.0, e.freq)) + Double(prefixLen) * 0.4 + (e.isUserWord ? 0.25 : 0.0)
+                        prefixCandidates.append(Candidate(
+                            text: e.word,
+                            pinyin: e.pinyin,
+                            consumedInputLength: consumedLen,
+                            consumedSyllables: prefixLen,
+                            score: score,
+                            source: e.isUserWord ? .userHistory : .lexicon
+                        ))
+                    }
+                }
+                prefixCandidates.sort { $0.score > $1.score }
+            }
+
             for m in exactLeaders { appendUnique(m) }
-            for s in sentences { appendUnique(s) }
-            // First-syllable chars for stepwise selection (after whole-input phrases).
+            // Always keep the top full-sentence Viterbi candidate right after exact whole-input matches (#1 when no exact match)
+            if let topSentence = sentences.first { appendUnique(topSentence) }
+            // Surface top sub-phrases (e.g. `不要`, `不要吃`, `今天`) immediately on Page 1-2 for stepwise selection
+            for p in prefixCandidates.prefix(8) { appendUnique(p) }
+            // Secondary Viterbi sentence variants follow top sub-phrases
+            for s in sentences.dropFirst() { appendUnique(s) }
+            // First-syllable chars for single-char stepwise selection
             for c in firstCharCandidates.prefix(firstThreePages) { appendUnique(c) }
             for m in fullMatches where m.consumedSyllables != fullSylCount { appendUnique(m) }
             for m in fullMatches { appendUnique(m) }
+            for p in prefixCandidates.dropFirst(8) { appendUnique(p) }
         } else {
             // Single syllable: emit highest-frequency chars first (already score-sorted), no multi-char noise.
             for m in fullMatches { appendUnique(m) }
@@ -1237,29 +1276,7 @@ public final class LexiconStore: @unchecked Sendable {
         // Other probationary fragments stay after normal matches (avoid accidental 1-count noise on page 1).
         for p in otherProbationary { appendUnique(p) }
 
-        // 3. Prefix words (length n-1 down to 2) from primary segmentation so user can select partial phrases cleanly!
-        let spans = primary.spans
-        if spans.count >= 2 {
-            let maxPrefixLen = min(spans.count - 1, 6)
-            for prefixLen in stride(from: maxPrefixLen, through: 2, by: -1) {
-                let subSpans = Array(spans[0..<prefixLen])
-                let consumedLen = subSpans.last?.end ?? 0
-                let entries = lookupFlexible(spans: subSpans, limit: 16, unprioritizedWords: unprioritizedWords)
-                for e in entries where !e.isNovelProbationary {
-                    let score = log10(max(1.0, e.freq)) + Double(prefixLen) * 0.4
-                    appendUnique(Candidate(
-                        text: e.word,
-                        pinyin: e.pinyin,
-                        consumedInputLength: consumedLen,
-                        consumedSyllables: prefixLen,
-                        score: score,
-                        source: e.isUserWord ? .userHistory : .lexicon
-                    ))
-                }
-            }
-        }
-
-        // 4. Remaining first-syllable characters (already pinned into the first 3 pages above for multi-syllable).
+        // 3. Remaining first-syllable characters (already pinned into the first 3 pages above for multi-syllable).
         for c in firstCharCandidates { appendUnique(c) }
 
         // Single-syllable offline list must stay strictly frequency-sorted (常用 → 低频).

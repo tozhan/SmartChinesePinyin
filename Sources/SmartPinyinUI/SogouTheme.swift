@@ -25,7 +25,10 @@ public struct SogouPalette: Sendable {
     public let shadowColor: Color
     public let isDark: Bool
 
-    public static func palette(for style: SogouThemeStyle) -> SogouPalette {
+    public static func palette(for style: SogouThemeStyle, isChineseMode: Bool = true) -> SogouPalette {
+        if !isChineseMode {
+            return englishPalette(for: style)
+        }
         switch style {
         case .sogouBlue:
             return SogouPalette(
@@ -100,6 +103,60 @@ public struct SogouPalette: Sendable {
             )
         }
     }
+
+    /// Distinct Emerald-Teal palette for English input mode so Chinese (blue/orange) vs English (emerald-teal)
+    /// is unmistakable at a glance in both light and dark themes.
+    private static func englishPalette(for style: SogouThemeStyle) -> SogouPalette {
+        switch style {
+        case .minimalDark:
+            return SogouPalette(
+                cardBackground: Color(red: 0.08, green: 0.15, blue: 0.14, opacity: 0.96),
+                cardBorder: Color(red: 0.22, green: 0.76, blue: 0.58, opacity: 0.44),
+                divider: Color(red: 0.25, green: 0.78, blue: 0.60, opacity: 0.18),
+                preeditText: Color(red: 0.34, green: 0.90, blue: 0.70),
+                secondaryHintText: Color(red: 0.56, green: 0.74, blue: 0.68),
+                candidateText: Color(red: 0.92, green: 0.98, blue: 0.95),
+                candidateIndex: Color(red: 0.48, green: 0.68, blue: 0.62),
+                selectedText: Color(red: 0.40, green: 0.95, blue: 0.75),
+                selectedIndex: Color(red: 0.40, green: 0.95, blue: 0.75),
+                selectedBackground: Color(red: 0.10, green: 0.38, blue: 0.30, opacity: 0.68),
+                accent: Color(red: 0.16, green: 0.78, blue: 0.58),
+                aiBadgeBackground: Color(red: 0.96, green: 0.68, blue: 0.22, opacity: 0.22),
+                aiBadgeText: Color(red: 1.0, green: 0.78, blue: 0.38),
+                schemeBadgeBackground: Color(red: 0.12, green: 0.64, blue: 0.48),
+                schemeBadgeText: .white,
+                contextBadgeBackground: Color(red: 0.16, green: 0.62, blue: 0.46, opacity: 0.24),
+                contextBadgeText: Color(red: 0.50, green: 0.92, blue: 0.74),
+                mutedText: Color(red: 0.52, green: 0.68, blue: 0.63),
+                shadowColor: Color.black.opacity(0.45),
+                isDark: true
+            )
+
+        case .sogouBlue, .sogouOrange:
+            return SogouPalette(
+                cardBackground: Color(red: 0.955, green: 0.995, blue: 0.978, opacity: 0.97),
+                cardBorder: Color(red: 0.52, green: 0.82, blue: 0.71),
+                divider: Color(red: 0.82, green: 0.93, blue: 0.88),
+                preeditText: Color(red: 0.04, green: 0.50, blue: 0.37),
+                secondaryHintText: Color(red: 0.36, green: 0.56, blue: 0.49),
+                candidateText: Color(red: 0.10, green: 0.20, blue: 0.17),
+                candidateIndex: Color(red: 0.42, green: 0.60, blue: 0.54),
+                selectedText: Color(red: 0.03, green: 0.46, blue: 0.34),
+                selectedIndex: Color(red: 0.03, green: 0.46, blue: 0.34),
+                selectedBackground: Color(red: 0.84, green: 0.96, blue: 0.91),
+                accent: Color(red: 0.06, green: 0.62, blue: 0.46),
+                aiBadgeBackground: Color(red: 1.0, green: 0.95, blue: 0.84),
+                aiBadgeText: Color(red: 0.78, green: 0.42, blue: 0.04),
+                schemeBadgeBackground: Color(red: 0.06, green: 0.58, blue: 0.43),
+                schemeBadgeText: .white,
+                contextBadgeBackground: Color(red: 0.88, green: 0.96, blue: 0.93),
+                contextBadgeText: Color(red: 0.06, green: 0.48, blue: 0.36),
+                mutedText: Color(red: 0.42, green: 0.58, blue: 0.52),
+                shadowColor: Color(red: 0.02, green: 0.22, blue: 0.16).opacity(0.18),
+                isDark: false
+            )
+        }
+    }
 }
 
 /// Native macOS translucent frosted glass material (`NSVisualEffectView`) for behind-window vibrancy.
@@ -148,18 +205,19 @@ struct FrostedCardBackdrop<ShapeType: InsettableShape>: View {
     let palette: SogouPalette
     let useFrostedGlass: Bool
     let borderOpacity: Double
+    var borderLineWidth: CGFloat = 1
 
     var body: some View {
         ZStack {
             if useFrostedGlass {
                 FrostedBackdropView(isDark: palette.isDark, cornerRadius: cornerRadius)
-                shape.fill(palette.cardBackground.opacity(palette.isDark ? 0.24 : 0.22))
+                shape.fill(palette.cardBackground.opacity(palette.isDark ? 0.30 : 0.32))
             } else {
                 shape.fill(palette.cardBackground.opacity(1.0))
             }
         }
         .clipShape(shape)
-        .overlay(shape.strokeBorder(palette.cardBorder.opacity(borderOpacity), lineWidth: 1))
+        .overlay(shape.strokeBorder(palette.cardBorder.opacity(borderOpacity), lineWidth: borderLineWidth))
     }
 }
 
