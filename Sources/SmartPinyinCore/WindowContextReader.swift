@@ -11,16 +11,37 @@ public struct WindowContextSnapshot: Sendable {
     public let isSecureInput: Bool
     /// Text immediately preceding the caret inside the focused input box (AX fallback when IMKit returns nil).
     public let focusedInputPrefix: String?
+    /// True ONLY when `focusedInputPrefix` was sliced at a verified caret offset (`AXSelectedTextRange`)
+    /// or confirmed empty. When `false` (e.g. Electron/Obsidian Tier-3 child-node aggregation without caret),
+    /// `focusedInputPrefix` is still used for LLM context but MUST NOT trigger same-line auto-spacing!
+    public let hasVerifiedCaretPosition: Bool
     /// Clean window title + recent chat/document messages from the active pane (already redacted).
     public let chatBackgroundContext: String
     /// Lightweight fingerprint identifying the current conversation/document pane (e.g. window title).
     public let windowTitle: String
+
+    public init(
+        bundleId: String,
+        isSecureInput: Bool,
+        focusedInputPrefix: String?,
+        hasVerifiedCaretPosition: Bool = true,
+        chatBackgroundContext: String,
+        windowTitle: String
+    ) {
+        self.bundleId = bundleId
+        self.isSecureInput = isSecureInput
+        self.focusedInputPrefix = focusedInputPrefix
+        self.hasVerifiedCaretPosition = hasVerifiedCaretPosition
+        self.chatBackgroundContext = chatBackgroundContext
+        self.windowTitle = windowTitle
+    }
 
     public static func secureBlocked(bundleId: String) -> WindowContextSnapshot {
         WindowContextSnapshot(
             bundleId: bundleId,
             isSecureInput: true,
             focusedInputPrefix: nil,
+            hasVerifiedCaretPosition: false,
             chatBackgroundContext: "",
             windowTitle: ""
         )
@@ -43,11 +64,11 @@ public final class WindowContextReader: @unchecked Sendable {
     private var cursorAnchorRange: CFRange?
     private var cursorCheckInFlight: Bool = false
 
-    /// Hard traversal budgets so giant Electron DOMs never burn CPU or delay typing.
-    private let maxVisitedNodes = 260
-    private let maxTraversalDepth = 14
-    private let maxTraversalSeconds: TimeInterval = 0.045
-    private let minRefreshInterval: TimeInterval = 1.2
+    /// Tight traversal budgets so background AX reads never burn CPU or slow down host Electron/Chromium renderers.
+    private let maxVisitedNodes = 180
+    private let maxTraversalDepth = 18
+    private let maxTraversalSeconds: TimeInterval = 0.035
+    private let minRefreshInterval: TimeInterval = 2.0
 
     public init() {}
 
@@ -83,7 +104,10 @@ public final class WindowContextReader: @unchecked Sendable {
         cursorCheckInFlight = false
         stateLock.unlock()
 
-        guard Self.isAccessibilityAuthorized(), pid > 0 else {
+        // CRITICAL: Never query AXUIElement on our own PID (`getpid()`): macOS HIServices dispatches
+        // self-targeted AX queries in-process on the background thread, triggering an AB-BA deadlock
+        // between AppKit's NSViewHierarchyLock (main thread) and SwiftUI's UpdateGroup lock!
+        guard Self.isAccessibilityAuthorized(), pid > 0, pid != getpid() else {
             completion?(myId)
             return
         }
@@ -120,7 +144,7 @@ public final class WindowContextReader: @unchecked Sendable {
         checkSelectedRange: Bool,
         completion: @escaping @Sendable (Bool) -> Void
     ) {
-        guard Self.isAccessibilityAuthorized(), pid > 0 else {
+        guard Self.isAccessibilityAuthorized(), pid > 0, pid != getpid() else {
             completion(false)
             return
         }
@@ -228,7 +252,14 @@ public final class WindowContextReader: @unchecked Sendable {
             completion(.secureBlocked(bundleId: bundleId))
             return
         }
-        guard Self.isAccessibilityAuthorized(), pid > 0 else {
+        // CRITICAL: Never run AXUIElement queries against our own process (`pid == getpid()` or own bundleId).
+        // In-process AX calls from `com.smartpinyin.axreader` enter SwiftUI NSHostingView.accessibilityChildren()
+        // off the main thread and deadlock with Main Thread AppKit constraint updates!
+        if pid <= 0 || pid == getpid() || bundleId == Bundle.main.bundleIdentifier {
+            completion(nil)
+            return
+        }
+        guard Self.isAccessibilityAuthorized() else {
             completion(nil)
             return
         }
@@ -282,21 +313,25 @@ public final class WindowContextReader: @unchecked Sendable {
         maxChatChars: Int
     ) -> WindowContextSnapshot? {
         let appElem = AXUIElementCreateApplication(pid)
-        // Strict 80ms IPC timeout so an unresponsive app can never stall our background reader
-        AXUIElementSetMessagingTimeout(appElem, 0.08)
+        // Strict 60ms IPC timeout so an unresponsive app can never stall our background reader.
+        // Deliberately do NOT inject `AXManualAccessibility = true` globally into Electron/Chromium apps
+        // (forcing full live AX DOM serialization degrades host renderer frame times & IMKit XPC latency!).
+        AXUIElementSetMessagingTimeout(appElem, 0.06)
 
         // 1. Inspect focused UI element FIRST — if it is ANY kind of password/sensitive field, abort immediately!
         let focusedElem = axElementAttribute(appElem, kAXFocusedUIElementAttribute)
         var focusedRect: CGRect? = nil
         var inputPrefix: String? = nil
+        var hasVerifiedCaret: Bool = false
 
         if let focused = focusedElem {
             if isElementSensitive(focused) {
                 return .secureBlocked(bundleId: bundleId)
             }
             focusedRect = axFrame(focused)
-            if let rawPrefix = extractFocusedInputPrefix(focused, maxChars: maxInputChars) {
-                inputPrefix = SensitiveTextRedactor.redactPreservingBoundary(rawPrefix)
+            if let extracted = extractFocusedInputPrefix(focused, maxChars: maxInputChars) {
+                inputPrefix = SensitiveTextRedactor.redactPreservingBoundary(extracted.prefix)
+                hasVerifiedCaret = extracted.hasExactCaret
             }
         }
 
@@ -318,12 +353,19 @@ public final class WindowContextReader: @unchecked Sendable {
             }
 
             if includeChatArea {
-                chatSnippets = extractChatMessages(
-                    from: windowElem,
-                    excludingFocused: focusedElem,
-                    focusedRect: focusedRect,
-                    maxChars: maxChatChars
-                )
+                // Only scrape surrounding chat bubbles in chat/messaging layouts (compact bottom input box).
+                // Full-page document/note/code editors (Obsidian, Notes, Cursor, VS Code, Xcode, or any tall
+                // focused editor >= 45% window height / >= 260pt) already expose their preceding text inside
+                // the editor itself, so scraping the window would duplicate document lines & UI tabs!
+                let windowRect = axFrame(windowElem)
+                if !Self.isFullPageDocumentEditor(bundleId: bundleId, focusedRect: focusedRect, windowRect: windowRect) {
+                    chatSnippets = extractChatMessages(
+                        from: windowElem,
+                        excludingFocused: focusedElem,
+                        focusedRect: focusedRect,
+                        maxChars: maxChatChars
+                    )
+                }
             }
         }
 
@@ -344,37 +386,180 @@ public final class WindowContextReader: @unchecked Sendable {
             bundleId: bundleId,
             isSecureInput: false,
             focusedInputPrefix: inputPrefix,
+            hasVerifiedCaretPosition: hasVerifiedCaret,
             chatBackgroundContext: trimmedBg,
             windowTitle: cleanTitle
         )
     }
 
-    /// Read text preceding the caret inside `focused` via `AXValue` + `AXSelectedTextRange`.
-    private func extractFocusedInputPrefix(_ element: AXUIElement, maxChars: Int) -> String? {
-        guard let value = axStringAttribute(element, kAXValueAttribute), !value.isEmpty else {
-            return nil
+    /// Identifies full-page document, note, and code editors where surrounding window scraping
+    /// would duplicate document paragraphs or pick up tab/breadcrumb UI chrome instead of chat bubbles.
+    static func isFullPageDocumentEditor(bundleId: String, focusedRect: CGRect?, windowRect: CGRect?) -> Bool {
+        let id = bundleId.lowercased()
+        let knownDocEditors = [
+            "md.obsidian",
+            "com.apple.notes",
+            "com.apple.textedit",
+            "com.apple.iwork.pages",
+            "com.apple.dt.xcode",
+            "com.microsoft.word",
+            "com.microsoft.vscode",
+            "com.todesktop.230313mzl4w4u92", // Cursor
+            "abnerworks.typora",
+            "notion.id",
+        ]
+        if knownDocEditors.contains(id)
+            || id.contains("obsidian")
+            || id.contains("jetbrains")
+            || id.contains("sublimetext")
+            || id.contains("prodrafts")
+            || id.contains("trae") {
+            return true
         }
+        if let f = focusedRect {
+            if f.height >= 260 {
+                return true
+            }
+            if let w = windowRect, w.height > 120, f.height >= w.height * 0.45 {
+                return true
+            }
+        }
+        return false
+    }
 
+    /// Read text preceding the caret inside `focused` using a 3-tier cascade:
+    /// 1. O(1) `AXStringForRange` parameterized query (works cleanly on huge documents & rich editors).
+    /// 2. Direct `AXValue` + `AXSelectedTextRange` slicing.
+    /// 3. Child `AXStaticText` aggregation for Electron/Chromium `contenteditable` rich-text boxes
+    ///    (plus climbing 1–2 editable parent levels when the focused element is an inner paragraph node).
+    private func extractFocusedInputPrefix(_ element: AXUIElement, maxChars: Int) -> (prefix: String, hasExactCaret: Bool)? {
         // Try reading caret location via AXSelectedTextRange
+        var caretLoc: Int? = nil
         var rangeRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
            let axVal = rangeRef,
            CFGetTypeID(axVal) == AXValueGetTypeID() {
             var cfRange = CFRange(location: 0, length: 0)
             if AXValueGetValue(axVal as! AXValue, .cfRange, &cfRange), cfRange.location >= 0 {
-                let ns = value as NSString
-                let loc = min(cfRange.location, ns.length)
-                if loc == 0 { return "" }
-                let start = max(0, loc - maxChars)
-                return ns.substring(with: NSRange(location: start, length: loc - start))
+                caretLoc = cfRange.location
             }
         }
 
-        // Fallback: tail of the input box if small enough to be a chat/search box
-        if value.count <= maxChars * 2 {
-            return String(value.suffix(maxChars))
+        // Tier 1: O(1) AXStringForRange directly before the caret (avoids copying huge AXValue buffers)
+        if let loc = caretLoc {
+            if loc == 0 {
+                // Check if this is an inner paragraph node inside a multi-paragraph web editor before returning ""
+                // Always terminate preceding sibling paragraph with `\n` so `updateImmediateAutoSpaceTail`
+                // recognizes the line break and NEVER inserts a leading space at the start of a new Obsidian header/line!
+                if let parentPrefix = extractPrecedingSiblingEditorText(from: element, maxChars: maxChars),
+                   !parentPrefix.isEmpty {
+                    let terminated = parentPrefix.hasSuffix("\n") ? parentPrefix : (parentPrefix + "\n")
+                    return (terminated, true)
+                }
+                return ("", true)
+            }
+            let start = max(0, loc - maxChars)
+            var queryRange = CFRange(location: start, length: loc - start)
+            if let axRange = AXValueCreate(.cfRange, &queryRange) {
+                var strRef: CFTypeRef?
+                if AXUIElementCopyParameterizedAttributeValue(
+                    element,
+                    kAXStringForRangeParameterizedAttribute as CFString,
+                    axRange,
+                    &strRef
+                ) == .success, let slice = strRef as? String, !slice.isEmpty {
+                    return (slice, true)
+                }
+            }
+        }
+
+        // Tier 2: Direct AXValue + caret range slicing (or full tail for small chat/search boxes)
+        if let value = axStringAttribute(element, kAXValueAttribute), !value.isEmpty {
+            if let loc = caretLoc {
+                let ns = value as NSString
+                let safeLoc = min(loc, ns.length)
+                if safeLoc == 0 { return ("", true) }
+                let start = max(0, safeLoc - maxChars)
+                return (ns.substring(with: NSRange(location: start, length: safeLoc - start)), true)
+            }
+            if value.count <= maxChars * 2 {
+                // Caret offset unknown: useful for LLM context, must NOT drive same-line auto-spacing!
+                return (String(value.suffix(maxChars)), false)
+            }
+        }
+
+        // Tier 3: Rich-text `contenteditable` / Electron boxes where AXValue is empty and text lives in child AXStaticText nodes
+        // Never mark as `hasExactCaret = true`: joined child spans do not guarantee exact cursor line alignment
+        // (prevents spurious leading spaces when starting a new Obsidian header or paragraph!).
+        let collected = collectInnerEditorText(element, maxChars: maxChars, maxNodes: 48, maxDepth: 6)
+        if !collected.isEmpty {
+            if let loc = caretLoc, loc > 0 {
+                let ns = collected as NSString
+                let safeLoc = min(loc, ns.length)
+                let start = max(0, safeLoc - maxChars)
+                return (ns.substring(with: NSRange(location: start, length: safeLoc - start)), false)
+            }
+            return (collected.count <= maxChars ? collected : String(collected.suffix(maxChars)), false)
+        }
+
+        // If AXValue explicitly exists and is "", confirm empty input box so stale context from an older chat clears
+        if let value = axStringAttribute(element, kAXValueAttribute), value.isEmpty {
+            return ("", true)
         }
         return nil
+    }
+
+    /// Collect visible `AXStaticText` spans inside a rich-text `contenteditable` input box (Electron/Chrome/Lark/Notion).
+    private func collectInnerEditorText(_ root: AXUIElement, maxChars: Int, maxNodes: Int, maxDepth: Int) -> String {
+        var pieces: [String] = []
+        var totalChars = 0
+        var visited = 0
+        var stack: [(AXUIElement, Int)] = [(root, 0)]
+
+        while !stack.isEmpty && visited < maxNodes && totalChars < maxChars * 2 {
+            let (node, depth) = stack.removeLast()
+            visited += 1
+            if depth > 0 && isElementSensitive(node) { continue }
+            let role = axStringAttribute(node, kAXRoleAttribute) ?? ""
+            if role == "AXStaticText" {
+                if let txt = axStringAttribute(node, kAXValueAttribute), !txt.isEmpty {
+                    pieces.append(txt)
+                    totalChars += txt.count
+                }
+                continue
+            }
+            guard depth < maxDepth, let children = axChildren(node), !children.isEmpty else { continue }
+            let slice = children.count > 20 ? children.suffix(20) : children[...]
+            for child in slice.reversed() {
+                stack.append((child, depth + 1))
+            }
+        }
+        return pieces.joined(separator: "\n")
+    }
+
+    /// When the user clicks at position 0 of an inner paragraph node inside a multi-paragraph web/Electron editor,
+    /// inspect up to 1 editable parent container (`AXTextArea` / `AXGroup`) to recover preceding paragraph text.
+    private func extractPrecedingSiblingEditorText(from element: AXUIElement, maxChars: Int) -> String? {
+        let role = axStringAttribute(element, kAXRoleAttribute) ?? ""
+        guard role == "AXStaticText" || role == "AXGroup" else { return nil }
+        guard let parent = axElementAttribute(element, kAXParentAttribute) else { return nil }
+        let parentRole = axStringAttribute(parent, kAXRoleAttribute) ?? ""
+        guard parentRole == "AXTextArea" || parentRole == "AXGroup" else { return nil }
+        guard !isElementSensitive(parent, cachedRole: parentRole),
+              let siblings = axChildren(parent), siblings.count >= 2, siblings.count <= 40 else {
+            return nil
+        }
+        var beforePieces: [String] = []
+        for sib in siblings {
+            if CFEqual(sib, element) { break }
+            let txt = collectInnerEditorText(sib, maxChars: maxChars, maxNodes: 16, maxDepth: 4)
+            if !txt.isEmpty {
+                beforePieces.append(txt)
+            }
+        }
+        guard !beforePieces.isEmpty else { return nil }
+        let joined = beforePieces.joined(separator: "\n")
+        return joined.count <= maxChars ? joined : String(joined.suffix(maxChars))
     }
 
     /// Spatial + structural traversal extracting recent readable messages from the active chat/document pane
@@ -405,7 +590,7 @@ public final class WindowContextReader: @unchecked Sendable {
 
         // Roles that hold readable text directly
         let textRoles: Set<String> = [
-            "AXStaticText", "AXTextArea", "AXTextField", "AXHeading",
+            "AXStaticText", "AXTextArea", "AXTextField", "AXHeading", "AXLink",
         ]
 
         // BFS from the window root prioritizing the main pane; capped by node count, depth & wall time
@@ -461,7 +646,7 @@ public final class WindowContextReader: @unchecked Sendable {
             guard depth < maxTraversalDepth else { continue }
             guard let children = axChildren(node) else { continue }
 
-            // Spatial pruning on container groups: skip narrow left sidebars entirely!
+            // Spatial pruning on container groups: skip left sidebars, right sidebars, and panels below the input box!
             var filteredChildren: [AXUIElement] = []
             filteredChildren.reserveCapacity(children.count)
             for child in children {
@@ -470,22 +655,35 @@ public final class WindowContextReader: @unchecked Sendable {
                     if cf.maxX < inRect.minX - 50 {
                         continue
                     }
+                    // Container is strictly to the right of the input pane -> inspector/thread sidebar, skip!
+                    if cf.minX > inRect.maxX + 100 {
+                        continue
+                    }
+                    // Container is strictly below the input box -> footer/status bar, skip!
+                    if cf.minY > inRect.maxY + 24 {
+                        continue
+                    }
                 }
                 filteredChildren.append(child)
             }
 
             // Push in reverse order onto DFS stack; for long chat lists (> 24 children),
-            // prioritize the LAST 20 items (most recent messages at the bottom of the chat!)
+            // prioritize the LAST 28 items (most recent messages at the bottom of the chat!)
             let slice: ArraySlice<AXUIElement>
-            if filteredChildren.count > 24 && (role == "AXList" || role == "AXTable" || role == "AXScrollArea" || role == "AXGroup" || role == "AXWebArea") {
-                slice = filteredChildren.suffix(20)
+            if filteredChildren.count > 28 && (role == "AXList" || role == "AXTable" || role == "AXScrollArea" || role == "AXGroup" || role == "AXWebArea") {
+                slice = filteredChildren.suffix(28)
             } else {
                 slice = filteredChildren[...]
             }
 
+            // Don't charge depth budget for transparent single-child wrapper AXGroups (common in React/Electron DOMs!)
+            let nextDepth = (filteredChildren.count == 1 && (role == "AXGroup" || role == "AXScrollArea" || role == "AXWebArea"))
+                ? depth
+                : (depth + 1)
+
             // Push earlier items first so the most recent items get visited / collected cleanly
             for child in slice.reversed() {
-                stack.append((child, depth + 1))
+                stack.append((child, nextDepth))
             }
         }
 
@@ -503,13 +701,13 @@ public final class WindowContextReader: @unchecked Sendable {
         var selectedReversed: [String] = []
         var totalLen = 0
         for item in sorted.reversed() {
-            let piece = item.text.count > 120 ? String(item.text.prefix(120)) : item.text
+            let piece = item.text.count > 160 ? String(item.text.prefix(160)) : item.text
             if totalLen + piece.count > maxChars && !selectedReversed.isEmpty {
                 break
             }
             selectedReversed.append(piece)
             totalLen += piece.count + 3
-            if selectedReversed.count >= 8 { break }
+            if selectedReversed.count >= 10 { break }
         }
 
         return selectedReversed.reversed()

@@ -10,12 +10,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import fcntl
+import gc
 import json
 import os
 import signal
 import sys
+import time
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 # Enforce strict offline mode at process start
 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -28,30 +30,152 @@ if str(ENGINE_DIR) not in sys.path:
 
 from predictor import MLXPinyinPredictor  # noqa: E402
 
+SELECTED_MODEL_FILE = Path.home() / "Library" / "Application Support" / "SmartPinyin" / "selected_model.txt"
+
+
+def discover_available_models(models_root: Path) -> List[Path]:
+    """Discover all locally installed offline MLX model directories under `models_root`."""
+    if not models_root.is_dir():
+        return []
+    found: List[Path] = []
+    for child in sorted(models_root.iterdir(), key=lambda p: p.name.lower()):
+        if child.is_dir() and (child / "config.json").exists():
+            found.append(child)
+    return found
+
+
+def load_persisted_model_choice(models_root: Path) -> Optional[Path]:
+    try:
+        if not SELECTED_MODEL_FILE.is_file():
+            return None
+        name = SELECTED_MODEL_FILE.read_text(encoding="utf-8").strip()
+        if not name or "/" in name or "\\" in name or ".." in name:
+            return None
+        candidate = models_root / name
+        if candidate.is_dir() and (candidate / "config.json").exists():
+            return candidate.resolve()
+    except OSError:
+        pass
+    return None
+
+
+def save_persisted_model_choice(model_name: str) -> None:
+    try:
+        SELECTED_MODEL_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SELECTED_MODEL_FILE.write_text(model_name + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
 
 class SmartPinyinDaemon:
-    def __init__(self, predictor: MLXPinyinPredictor, socket_path: Path) -> None:
+    def __init__(
+        self,
+        predictor: MLXPinyinPredictor,
+        socket_path: Path,
+        models_root: Path,
+        cache_dir: Path,
+        cache_limit_mb: int,
+        max_kv_slots: int,
+    ) -> None:
         self.predictor = predictor
         self.socket_path = socket_path
+        self.models_root = models_root
+        self.cache_dir = cache_dir
+        self.cache_limit_mb = cache_limit_mb
+        self.max_kv_slots = max_kv_slots
         self._stop_event = asyncio.Event()
+
+    def _ping_payload(self) -> Dict[str, Any]:
+        mem = self.predictor.memory_stats()
+        avail = [p.name for p in discover_available_models(self.models_root)]
+        if self.predictor.model_name not in avail:
+            avail.insert(0, self.predictor.model_name)
+        return {
+            "ok": True,
+            "model_name": self.predictor.model_name,
+            "available_models": avail,
+            "backend": getattr(self.predictor, "backend_name", "mlx"),
+            "offline": True,
+            "vocab_indexed": self.predictor.pinyin_index.size,
+            "kv_cache_slots": mem["kv_cache_slots"],
+            "max_kv_slots": mem["max_kv_slots"],
+            "active_mem_mb": mem["active_mem_mb"],
+            "cache_mem_mb": mem["cache_mem_mb"],
+            "cache_limit_mb": mem["cache_limit_mb"],
+        }
+
+    def _switch_model(self, target_name: str) -> Dict[str, Any]:
+        target_name = target_name.strip()
+        if not target_name or "/" in target_name or "\\" in target_name or ".." in target_name:
+            return {"ok": False, "error": f"invalid model name: {target_name}"}
+        if target_name == self.predictor.model_name:
+            save_persisted_model_choice(target_name)
+            return self._ping_payload()
+        target_path = (self.models_root / target_name).resolve()
+        if not target_path.is_dir() or not (target_path / "config.json").exists():
+            return {"ok": False, "error": f"model not found: {target_name}"}
+
+        t0 = time.perf_counter()
+        print(f"[daemon] Switching local MLX model: {self.predictor.model_name} -> {target_name} ...", flush=True)
+        old_predictor = self.predictor
+        try:
+            old_predictor.trim_memory(evict_all_slots=True)
+        except Exception:
+            pass
+        # Release old weights before loading the new model to avoid peaking unified RAM
+        try:
+            old_predictor.model = None
+            old_predictor.tokenizer = None
+            old_predictor._slots.clear()
+        except Exception:
+            pass
+        self.predictor = None  # type: ignore[assignment]
+        del old_predictor
+        gc.collect()
+        gc.collect()
+        try:
+            import mlx.core as mx
+            mx.clear_cache()
+        except Exception:
+            pass
+
+        try:
+            self.predictor = MLXPinyinPredictor(
+                str(target_path),
+                self.cache_dir,
+                cache_limit_mb=self.cache_limit_mb,
+                max_task_slots=self.max_kv_slots,
+            )
+        except Exception as exc:
+            # Best-effort recovery if the new model fails to load
+            fallback = resolve_default_model_dir()
+            self.predictor = MLXPinyinPredictor(
+                str(fallback),
+                self.cache_dir,
+                cache_limit_mb=self.cache_limit_mb,
+                max_task_slots=self.max_kv_slots,
+            )
+            return {"ok": False, "error": f"failed to load {target_name}: {exc}"}
+
+        save_persisted_model_choice(target_name)
+        elapsed = time.perf_counter() - t0
+        payload = self._ping_payload()
+        payload["switch_seconds"] = round(elapsed, 2)
+        print(
+            f"[daemon] Switched model to {self.predictor.model_name} in {elapsed:.2f}s "
+            f"(active={payload['active_mem_mb']}MB)",
+            flush=True,
+        )
+        return payload
 
     def handle_request(self, req: Dict[str, Any]) -> Dict[str, Any]:
         action = req.get("action", "")
 
         if action == "ping":
-            mem = self.predictor.memory_stats()
-            return {
-                "ok": True,
-                "model_name": self.predictor.model_name,
-                "backend": getattr(self.predictor, "backend_name", "mlx"),
-                "offline": True,
-                "vocab_indexed": self.predictor.pinyin_index.size,
-                "kv_cache_slots": mem["kv_cache_slots"],
-                "max_kv_slots": mem["max_kv_slots"],
-                "active_mem_mb": mem["active_mem_mb"],
-                "cache_mem_mb": mem["cache_mem_mb"],
-                "cache_limit_mb": mem["cache_limit_mb"],
-            }
+            return self._ping_payload()
+
+        if action == "switch_model":
+            return self._switch_model(str(req.get("model_name", "")))
 
         if action == "trim_memory":
             evict_all = bool(req.get("evict_all", False))
@@ -186,8 +310,9 @@ class SmartPinyinDaemon:
 def resolve_default_model_dir() -> Path:
     root = ENGINE_DIR.parent
     candidates = [
-        root / "models" / "Qwen2.5-0.5B-4bit",
+        root / "models" / "Qwen3-1.7B-Base-4bit",
         root / "models" / "Qwen2.5-1.5B-4bit",
+        root / "models" / "Qwen2.5-0.5B-4bit",
         root / "models" / "Qwen2.5-0.5B-GGUF" / "qwen2.5-0.5b-instruct-q4_k_m.gguf",
         Path.home() / "Library" / "Application Support" / "SmartPinyin" / "models" / "Qwen2.5-0.5B-4bit",
         Path.home() / "Library" / "Application Support" / "SmartPinyin" / "models" / "Qwen2.5-0.5B-GGUF" / "qwen2.5-0.5b-instruct-q4_k_m.gguf",
@@ -235,6 +360,10 @@ def main() -> None:
     args = parser.parse_args()
 
     model_path = Path(args.model).expanduser().resolve()
+    models_root = model_path.parent if model_path.is_dir() else model_path.parent.parent
+    persisted = load_persisted_model_choice(models_root)
+    if persisted is not None:
+        model_path = persisted
     if not model_path.exists():
         print(
             f"[daemon] ERROR: Local model directory not found: {model_path}\n"
@@ -257,13 +386,23 @@ def main() -> None:
         sys.exit(0)
 
     try:
+        cache_dir = Path(args.cache_dir).expanduser()
         predictor = MLXPinyinPredictor(
             str(model_path),
-            Path(args.cache_dir).expanduser(),
+            cache_dir,
             cache_limit_mb=args.cache_limit_mb,
             max_task_slots=args.max_kv_slots,
         )
-        daemon = SmartPinyinDaemon(predictor, socket_path)
+        daemon = SmartPinyinDaemon(
+            predictor,
+            socket_path,
+            models_root=models_root,
+            cache_dir=cache_dir,
+            cache_limit_mb=args.cache_limit_mb,
+            max_kv_slots=args.max_kv_slots,
+        )
+        # Drop local reference so hot-swapping models via `switch_model` frees 100% of old GPU weights!
+        del predictor
         asyncio.run(daemon.serve())
     finally:
         try:

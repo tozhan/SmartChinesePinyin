@@ -34,6 +34,8 @@ final class AcceptKeyEventTap: @unchecked Sendable {
     private var state = FilterState()
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var tapThread: Thread?
+    private var tapRunLoop: CFRunLoop?
     private var onIntercept: ((InterceptAction) -> Void)?
 
     init(onIntercept: @escaping (InterceptAction) -> Void) {
@@ -116,14 +118,31 @@ final class AcceptKeyEventTap: @unchecked Sendable {
         }
 
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
+
+        // CRITICAL: Host the CGEventTap on its OWN dedicated high-priority background RunLoop thread
+        // (NEVER on CFRunLoopGetMain!) so any main-thread UI/XPC stall can NEVER block system-wide keyboard input!
+        let ready = DispatchSemaphore(value: 0)
+        var startedRunLoop: CFRunLoop? = nil
+        let thread = Thread {
+            let rl = CFRunLoopGetCurrent()
+            CFRunLoopAddSource(rl, source, .commonModes)
+            startedRunLoop = rl
+            ready.signal()
+            CFRunLoopRun()
+        }
+        thread.name = "com.smartpinyin.eventtap"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        _ = ready.wait(timeout: .now() + 1.0)
 
         lock.lock()
         self.eventTap = tap
         self.runLoopSource = source
+        self.tapThread = thread
+        self.tapRunLoop = startedRunLoop
         lock.unlock()
-        NSLog("[SmartPinyinIM] AcceptKeyEventTap ACTIVE (Tab/Enter isolated from host apps like Obsidian/Cursor)")
+        NSLog("[SmartPinyinIM] AcceptKeyEventTap ACTIVE on dedicated background thread")
         return true
     }
 
@@ -131,16 +150,22 @@ final class AcceptKeyEventTap: @unchecked Sendable {
         lock.lock()
         let tap = eventTap
         let src = runLoopSource
+        let rl = tapRunLoop
         eventTap = nil
         runLoopSource = nil
+        tapRunLoop = nil
+        tapThread = nil
         lock.unlock()
 
         if let tap {
             CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
         }
-        if let src {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+        if let rl {
+            if let src {
+                CFRunLoopRemoveSource(rl, src, .commonModes)
+            }
+            CFRunLoopStop(rl)
         }
     }
 

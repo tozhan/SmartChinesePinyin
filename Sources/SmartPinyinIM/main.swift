@@ -157,6 +157,8 @@ final class IMRuntime {
     private var acceptKeyEventTap: AcceptKeyEventTap?
     private var pendingModifierAcceptWorkItem: DispatchWorkItem?
     private var pendingModifierAcceptGeneration: UInt64 = 0
+    private var cursorContextSyncWorkItem: DispatchWorkItem?
+    private var cursorContextSyncGeneration: UInt64 = 0
 
     // Cursor-departure / caret-drift detection state (timer ONLY runs while candidatePanel is visible!)
     private var caretDriftTimer: Timer?
@@ -233,6 +235,7 @@ final class IMRuntime {
 
     func clearActiveClient() {
         cancelPendingModifierAccept()
+        cancelPendingCursorContextSync()
         stopCaretDriftWatcher()
         markedClearGeneration &+= 1
         modifierTapDetector.resetPending()
@@ -276,6 +279,29 @@ final class IMRuntime {
         candidatePanel.hide()
     }
 
+    /// Commits any active composition cleanly to `targetClient` (defaulting to `activeClient`)
+    /// when focus leaves the current input box (clicking away, Cmd+Tab, switching tabs/spaces/clients,
+    /// or `deactivateServer`/`commitComposition`), WITHOUT popping up an idle AI recommendation bar.
+    /// Idempotent: once committed, `engine.isComposing` is `false` so subsequent IMKit callbacks never double-insert.
+    func commitCompositionAndDismissForFocusDeparture(
+        client targetClient: (any IMKTextInput & NSObjectProtocol)? = nil
+    ) {
+        stopCaretDriftWatcher()
+        engine.resetImmediateAutoSpaceBoundary()
+        let resolvedClient = targetClient ?? activeClient
+        if engine.isComposing {
+            let action = engine.commitCurrentCompositionWithoutNextPredict()
+            apply(action: action, to: resolvedClient)
+        } else {
+            let snap = engine.currentSnapshot
+            if snap.mode != .hidden || snap.llmStatus.isPredicting || !snap.autoRecommendations.isEmpty {
+                engine.dismissPanel()
+            }
+        }
+        lastValidCaretRect = .zero
+        candidatePanel.hide()
+    }
+
     func stopCaretDriftWatcher() {
         caretDriftTimer?.invalidate()
         caretDriftTimer = nil
@@ -299,18 +325,13 @@ final class IMRuntime {
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         anchorFrontPID = frontPID
         anchorMode = mode
-        // Only record a genuinely live caret rect as anchor (never a stale fallback from before insertText!)
-        let liveRect = queryLiveCaretRect(for: client, isComposing: mode == .composing)
-        anchorCaretRect = isValidScreenCaretRect(liveRect) ? liveRect : .zero
-        anchorSelectedRange = client.selectedRange()
+        // Reuse the already-resolved `caretRect` instead of issuing duplicate synchronous XPC round-trips
+        // (`attributes` + `selectedRange` + `markedRange`) right on Keystroke #1!
+        anchorCaretRect = isValidScreenCaretRect(caretRect) ? caretRect : .zero
+        anchorSelectedRange = NSRange(location: NSNotFound, length: 0)
         panelOpenedUptime = ProcessInfo.processInfo.systemUptime
         anchorAXId = 0
-        if mode == .composing {
-            let mr = client.markedRange()
-            anchorHadMarkedRange = (mr.location != NSNotFound && mr.length > 0)
-        } else {
-            anchorHadMarkedRange = false
-        }
+        anchorHadMarkedRange = false
 
         // For `.nextPredict`, wait 350ms for Electron/Chrome/Lark to finish laying out the just-committed
         // text before capturing the AX cursor anchor, preventing false-positive dismissal right after commit!
@@ -321,6 +342,10 @@ final class IMRuntime {
                 let settledSel = curClient.selectedRange()
                 if settledSel.location != NSNotFound {
                     self.anchorSelectedRange = settledSel
+                }
+                if self.anchorMode == .composing {
+                    let mr = curClient.markedRange()
+                    self.anchorHadMarkedRange = (mr.location != NSNotFound && mr.length > 0)
                 }
                 let settledRect = self.queryLiveCaretRect(for: curClient, isComposing: self.anchorMode == .composing)
                 if self.isValidScreenCaretRect(settledRect) {
@@ -336,7 +361,7 @@ final class IMRuntime {
         }
 
         if caretDriftTimer == nil {
-            let timer = Timer(timeInterval: 0.18, repeats: true) { [weak self] _ in
+            let timer = Timer(timeInterval: 0.30, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.checkCaretDriftNow(allowTypingGrace: true)
                 }
@@ -360,7 +385,7 @@ final class IMRuntime {
         let myPID = ProcessInfo.processInfo.processIdentifier
         let curPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         if anchorFrontPID > 0, curPID > 0, curPID != anchorFrontPID, curPID != myPID {
-            dismissCandidatePanelForCursorDeparture(clearClientMarkedText: snap.mode == .composing)
+            commitCompositionAndDismissForFocusDeparture()
             return
         }
 
@@ -395,7 +420,10 @@ final class IMRuntime {
         }
 
         // 3. Screen-space caret rectangle drift (scrolled away, cursor jumped, window moved)
-        let liveRect = queryLiveCaretRect(for: client, isComposing: snap.mode == .composing)
+        // Skip synchronous cross-process `attributes(...)` IPC while the user is actively typing so the drift
+        // watcher NEVER contends with live keystrokes on busy Electron/Chromium renderers!
+        let activelyTypingNow = (snap.mode == .composing && allowTypingGrace && (now - lastTypingActivityUptime) < 0.45)
+        let liveRect = activelyTypingNow ? .zero : queryLiveCaretRect(for: client, isComposing: snap.mode == .composing)
         if isValidScreenCaretRect(liveRect) {
             if !isValidScreenCaretRect(anchorCaretRect) || inNextPredictSettleWindow {
                 // Establish/settle live anchor right after commit layout completes
@@ -411,7 +439,7 @@ final class IMRuntime {
                         lastValidCaretRect = liveRect
                         candidatePanel.update(snapshot: snap, settings: engine.settings, anchorRect: liveRect)
                     } else {
-                        dismissCandidatePanelForCursorDeparture(clearClientMarkedText: snap.mode == .composing)
+                        commitCompositionAndDismissForFocusDeparture()
                         return
                     }
                 }
@@ -431,7 +459,7 @@ final class IMRuntime {
                 guard drifted else { return }
                 Task { @MainActor [weak self] in
                     guard let self, self.caretAnchorGeneration == myGen, self.candidatePanel.isVisible else { return }
-                    self.dismissCandidatePanelForCursorDeparture(clearClientMarkedText: self.engine.isComposing)
+                    self.commitCompositionAndDismissForFocusDeparture()
                 }
             }
         }
@@ -453,7 +481,7 @@ final class IMRuntime {
                 let snap = self.engine.currentSnapshot
                 if self.candidatePanel.isVisible || snap.mode != .hidden || self.engine.isComposing || snap.llmStatus.isPredicting {
                     if self.anchorFrontPID == 0 || activatedPID != self.anchorFrontPID {
-                        self.dismissCandidatePanelForCursorDeparture(clearClientMarkedText: self.engine.isComposing)
+                        self.commitCompositionAndDismissForFocusDeparture()
                     }
                 }
             }
@@ -468,7 +496,7 @@ final class IMRuntime {
                 self.engine.resetImmediateAutoSpaceBoundary()
                 let snap = self.engine.currentSnapshot
                 if self.candidatePanel.isVisible || snap.mode != .hidden || self.engine.isComposing || snap.llmStatus.isPredicting {
-                    self.dismissCandidatePanelForCursorDeparture(clearClientMarkedText: self.engine.isComposing)
+                    self.commitCompositionAndDismissForFocusDeparture()
                 }
             }
         }
@@ -487,6 +515,76 @@ final class IMRuntime {
         pendingModifierAcceptGeneration &+= 1
         pendingModifierAcceptWorkItem?.cancel()
         pendingModifierAcceptWorkItem = nil
+    }
+
+    func cancelPendingCursorContextSync() {
+        cursorContextSyncGeneration &+= 1
+        cursorContextSyncWorkItem?.cancel()
+        cursorContextSyncWorkItem = nil
+    }
+
+    /// Best-effort read of text preceding the caret from the host application via IMKit.
+    @discardableResult
+    func pullSurroundingContextIfAvailable(
+        from client: any IMKTextInput & NSObjectProtocol,
+        triggerAutoRecommend: Bool = false,
+        allowZeroReset: Bool = false
+    ) -> Bool {
+        guard !WindowContextReader.isSystemSecureInputActive() else {
+            engine.setSecureFieldActive(true)
+            return false
+        }
+        let sel = client.selectedRange()
+        guard sel.location != NSNotFound else { return false }
+        if sel.location == 0 {
+            // Chrome / Electron / Cursor / ChatGPT / Lark / Obsidian routinely report `{0, 0}`
+            // even when text exists before the caret; fall back to AX instead of wiping context!
+            if allowZeroReset,
+               let afterCaret = client.attributedSubstring(from: NSRange(location: 0, length: 1)),
+               !afterCaret.string.isEmpty {
+                engine.resetImmediateAutoSpaceBoundary()
+            }
+            return false
+        }
+        let readLen = min(sel.location, engine.settings.maxContextChars)
+        let range = NSRange(location: sel.location - readLen, length: readLen)
+        if let attr = client.attributedSubstring(from: range), !attr.string.isEmpty {
+            let safe = SensitiveTextRedactor.redactPreservingBoundary(attr.string)
+            // Feed LLM context & rollback reconciliation without overriding `immediateAutoSpaceTail`
+            // after a click / focus change / cursor jump (prevents spurious leading spaces in Obsidian headers!).
+            engine.syncSurroundingPrefix(
+                safe,
+                triggerAutoRecommend: triggerAutoRecommend,
+                updateAutoSpaceBoundary: false
+            )
+            return true
+        }
+        return false
+    }
+
+    /// Silently re-reads surrounding text & active chat pane after the user clicks into a conversation
+    /// or navigates the cursor (arrows / Home / End), updating `前文 N字` and warming the LLM KV cache
+    /// BEFORE the first keystroke — without ever popping up the candidate/recommendation UI!
+    func scheduleSilentContextSyncAfterCursorMove(delay: TimeInterval = 0.11) {
+        cancelPendingCursorContextSync()
+        guard !NSApp.isActive else { return }
+        let gen = cursorContextSyncGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.cursorContextSyncGeneration == gen,
+                  !self.engine.isComposing,
+                  !NSApp.isActive,
+                  let client = self.activeClient else { return }
+            self.cursorContextSyncWorkItem = nil
+            if WindowContextReader.isSystemSecureInputActive() {
+                self.engine.setSecureFieldActive(true)
+                return
+            }
+            let gotIMKit = self.pullSurroundingContextIfAvailable(from: client, triggerAutoRecommend: false)
+            self.refreshWindowContext(for: client, hasIMKitText: gotIMKit, force: true)
+        }
+        cursorContextSyncWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// If a single-tap Command AI-accept is waiting briefly to disambiguate from a double-Command toggle,
@@ -622,7 +720,7 @@ final class IMRuntime {
         globalModifierMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [
                 .flagsChanged, .keyDown,
-                .leftMouseDown, .rightMouseDown, .otherMouseDown,
+                .leftMouseDown, .leftMouseUp, .rightMouseDown, .otherMouseDown,
                 .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
                 .scrollWheel
             ]
@@ -643,6 +741,18 @@ final class IMRuntime {
                     // Any normal key press, mouse click, drag, or scroll immediately disqualifies a pending Shift/modifier tap!
                     self.noteModifierDisqualifyingActivity(at: now, eventTimestamp: evTimestamp)
 
+                    // After a left-click finishes outside our panels, silently refresh surrounding text & chat pane
+                    // so switching conversations or placing the cursor mid-paragraph loads context immediately!
+                    if evType == .leftMouseUp {
+                        guard !self.candidatePanel.containsScreenPoint(mouseLoc),
+                              !self.statusBarPanel.containsScreenPoint(mouseLoc) else {
+                            return
+                        }
+                        self.windowContextReader.invalidateThrottle()
+                        self.scheduleSilentContextSyncAfterCursorMove(delay: 0.12)
+                        return
+                    }
+
                     // Mouse click outside our candidate/status panels means the user's cursor is leaving!
                     if evType == .leftMouseDown || evType == .rightMouseDown || evType == .otherMouseDown {
                         guard !self.candidatePanel.containsScreenPoint(mouseLoc),
@@ -658,15 +768,12 @@ final class IMRuntime {
                         if snap.mode == .nextPredict || (!self.engine.isComposing && snap.llmStatus.isPredicting) {
                             self.dismissCandidatePanelForCursorDeparture(clearClientMarkedText: false)
                         } else if snap.mode == .composing {
-                            // Give compliant native apps ~35ms to invoke `commitComposition(_:)` synchronously;
-                            // if the host app did NOT dismiss composition on click-away, clean up automatically!
-                            let clickGen = self.typingActivityGeneration
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
-                                guard let self,
-                                      self.engine.isComposing,
-                                      self.typingActivityGeneration == clickGen else { return }
-                                self.dismissCandidatePanelForCursorDeparture(clearClientMarkedText: true)
-                            }
+                            // Commit immediately to the original client's active markedRange BEFORE Electron/Chromium
+                            // finishes moving focus to the clicked target (idempotent if host also calls `commitComposition`).
+                            self.commitCompositionAndDismissForFocusDeparture()
+                        }
+                        if evType == .leftMouseDown {
+                            self.scheduleSilentContextSyncAfterCursorMove(delay: 0.16)
                         }
                         return
                     }
@@ -833,6 +940,9 @@ final class IMRuntime {
             self?.ensureBundledLLMDaemon()
             self?.engine.refreshLLMStatus()
         }
+        preferencesWindow.onSwitchLLMModel = { [weak self] modelName in
+            self?.engine.switchLLMModel(to: modelName)
+        }
         preferencesWindow.onTrimLLMMemory = { [weak self] in
             self?.engine.trimLLMMemory()
         }
@@ -893,7 +1003,7 @@ final class IMRuntime {
         force: Bool = false
     ) {
         let bundleId = client.bundleIdentifier() ?? ""
-        guard !bundleId.isEmpty else { return }
+        guard !bundleId.isEmpty, bundleId != Self.imBundleID, !NSApp.isActive else { return }
 
         if WindowContextReader.isSystemSecureInputActive() || SensitiveTextRedactor.isBlockedApplication(bundleId: bundleId) {
             engine.setSecureFieldActive(true)
@@ -915,18 +1025,24 @@ final class IMRuntime {
         } else {
             return
         }
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return }
 
+        let startedEditGen = engine.userEditGeneration
         windowContextReader.readContextAsync(
             bundleId: bundleId,
             pid: pid,
             includeChatArea: settings.includeChatAreaContext,
             maxInputChars: settings.maxContextChars,
-            maxChatChars: 320,
+            maxChatChars: 420,
             force: force
         ) { [weak self] snapshot in
             guard let snapshot else { return }
             Task { @MainActor [weak self] in
-                self?.engine.applyWindowContext(snapshot, hasIMKitSurroundingText: hasIMKitText)
+                self?.engine.applyWindowContext(
+                    snapshot,
+                    hasIMKitSurroundingText: hasIMKitText,
+                    expectedEditGeneration: startedEditGen
+                )
             }
         }
     }
@@ -1016,11 +1132,6 @@ final class IMRuntime {
 
                 if !panelWasVisible || modeChanged {
                     captureCaretAnchorAndStartWatcher(client: client, mode: snapshot.mode, caretRect: caretRect)
-                } else if snapshot.mode == .composing && !anchorHadMarkedRange {
-                    let mr = client.markedRange()
-                    if mr.location != NSNotFound && mr.length > 0 {
-                        anchorHadMarkedRange = true
-                    }
                 }
             }
         } else {
@@ -1042,7 +1153,7 @@ final class IMRuntime {
 
         // Only redraw floating status bar when status-bar-visible state actually changed
         let s = engine.settings
-        let statusSig = "\(snapshot.isChineseMode)|\(snapshot.scheme.rawValue)|\(snapshot.isFullWidthPunctuation)|\(snapshot.taskContextLength)|\(snapshot.llmStatus.connected)|\(s.showFloatingStatusBar)|\(s.candidatePositionMode.rawValue)|\(s.theme.rawValue)|\(s.useFrostedGlass)|\(Int(round(s.candidateOpacity * 100)))|\(s.enableLLMPrediction)"
+        let statusSig = "\(snapshot.isChineseMode)|\(snapshot.scheme.rawValue)|\(snapshot.isFullWidthPunctuation)|\(snapshot.taskContextLength)|\(snapshot.llmContextLength)|\(snapshot.llmStatus.connected)|\(s.showFloatingStatusBar)|\(s.candidatePositionMode.rawValue)|\(s.theme.rawValue)|\(s.useFrostedGlass)|\(Int(round(s.candidateOpacity * 100)))|\(s.enableLLMPrediction)"
         if statusSig != lastStatusBarSignature {
             lastStatusBarSignature = statusSig
             statusBarPanel.update(snapshot: snapshot, settings: s)

@@ -7,8 +7,9 @@ Sources (100% local/open-source, baked offline into SQLite at build time):
 2. `jieba` full built-in Chinese word frequency corpus (~337k multi-char CJK words, no 120k truncation).
 3. `pypinyin` phrase dictionary (`phrases_dict`, ~47k proofread phrases/idioms) + single-character heteronyms.
 4. Curated modern Chinese computing / AI / daily vocabulary boost list.
-5. Offline English vocabulary extracted from Qwen2.5's local BPE vocabulary (`vocab.json`),
-   macOS `/usr/share/dict/words`, and curated software engineering / AI / macOS terminology.
+5. Offline English vocabulary combining `wordfreq` modern English corpus (~100k words with calibrated
+   Zipf frequencies), Qwen2.5's local BPE vocabulary (`vocab.json`), macOS `/usr/share/dict/words`
+   validity filtering, and curated software engineering / AI / macOS terminology.
 
 Once generated, `data/lexicon.sqlite` is 100% self-contained and offline.
 """
@@ -32,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "llm_engine"))
 from pinyin_index import normalize_syllable  # noqa: E402
 
 CJK_RE = re.compile(r"^[\u4e00-\u9fff]+$")
-ASCII_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.\-+]*$")
+ASCII_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.\-+']*$")
 
 
 # High-frequency modern & everyday Chinese terms
@@ -353,10 +354,13 @@ def _is_english_inflection(low: str, sys_dict: Set[str]) -> bool:
 
 
 def collect_english_words(root_dir: Path) -> Dict[str, Tuple[str, int]]:
-    """Build a clean modern offline English frequency dictionary by intersecting Qwen2.5's modern BPE
-    vocab with `/usr/share/dict/words` (base lemmas + regular inflections) plus curated tech vocabulary.
-    This eliminates ~28k archaic 1934 Webster's fossils (`codeclination`, `codecree`, `codelight`) and
-    BPE half-word fragments while preserving 21k+ high-frequency modern English & developer words."""
+    """Build a comprehensive modern offline English frequency dictionary (~100k words) combining:
+    1. `wordfreq` modern English corpus (Wikipedia, Books, News, Subtitles, Web) filtered by
+       `/usr/share/dict/words` (base lemmas + regular inflections) + high-frequency modern words/contractions.
+    2. Qwen2.5's local BPE whole-word vocabulary (`vocab.json`).
+    3. Curated software engineering / AI / macOS vocabulary.
+    Covers medical/academic/long multi-token words (`rheumatic`, `rheumatoid`, `cardiovascular`,
+    `ubiquitous`, `don't`, `i'm`) while rejecting archaic 1934 Webster fossils (`codeclination`, `codecree`)."""
     # lower_word -> (canonical_word, freq)
     en_map: Dict[str, Tuple[str, int]] = {}
 
@@ -380,8 +384,47 @@ def collect_english_words(root_dir: Path) -> Dict[str, Tuple[str, int]]:
     if dict_path.exists():
         for line in dict_path.read_text(encoding="utf-8", errors="ignore").splitlines():
             w = line.strip()
-            if 2 <= len(w) <= 20 and w.isalpha():
+            if 2 <= len(w) <= 24 and w.isalpha():
                 sys_dict.add(w.lower())
+
+    # 0. Modern English frequency corpus via `wordfreq` (captures multi-token medical/academic/everyday words
+    #    such as `rheumatic`, `rheumatoid`, `rheumatism`, `cardiovascular`, `pneumothorax`, `ubiquitous`
+    #    that Qwen2.5 BPE splits into subwords, while rejecting 0-frequency 1934 Webster fossils).
+    try:
+        import wordfreq  # type: ignore
+
+        wf_added = 0
+        for w in wordfreq.iter_wordlist("en", wordlist="large"):
+            if not (2 <= len(w) <= 24) or not w.isascii():
+                continue
+            is_contraction = (
+                "'" in w
+                and w[0].isalpha()
+                and w[-1].isalpha()
+                and all(c.isalpha() or c == "'" for c in w)
+            )
+            if not (w.isalpha() or is_contraction):
+                continue
+            low = w.lower()
+            z = wordfreq.zipf_frequency(low, "en")
+            if z < 1.1:
+                continue
+            if is_contraction:
+                if z < 3.2:
+                    continue
+            else:
+                in_dict = (low in sys_dict) or _is_english_inflection(low, sys_dict) if sys_dict else True
+                if not in_dict and z < 3.3:
+                    continue
+            # Smooth exponential calibration mapping Zipf [1.1 .. 7.5] -> freq [250 .. 320_000]
+            # so every +1.0 Zipf gives a clean linear boost in log10(freq) ranking.
+            norm = (min(max(z, 1.1), 7.5) - 1.1) / 6.4
+            freq = int(round(250.0 * (1280.0 ** norm)))
+            add_en(low, freq)
+            wf_added += 1
+        print(f"[lexicon] wordfreq modern English corpus loaded: {wf_added:,} words.")
+    except ImportError:
+        print("[lexicon] wordfreq not installed; falling back to Qwen2.5 BPE + curated English vocabulary.")
 
     # 1. Extract high-frequency modern whole English words from local Qwen2.5 BPE vocab.json
     # Lower BPE token ID = higher real-world 2024 corpus frequency!
@@ -760,12 +803,12 @@ def build_lexicon(output_path: Path, max_words: int = 350000) -> None:
 
     print("[lexicon] Building offline English & tech vocabulary ...")
     en_map = collect_english_words(root_dir)
-    # Keep top 45,000 English words by frequency (plenty for everyday + engineering use, super compact)
+    # Keep up to 150,000 clean modern English words by frequency (covers ~100k everyday/academic/medical words)
     en_rows = sorted(
         ((word, low, freq) for low, (word, freq) in en_map.items()),
         key=lambda x: x[2],
         reverse=True,
-    )[:45000]
+    )[:150000]
     print(f"[lexicon] Kept {len(en_rows):,} offline English words.")
 
     print(f"[lexicon] Writing {len(entries):,} Chinese + {len(en_rows):,} English entries to {output_path} ...")

@@ -77,9 +77,10 @@ def test_proactive_first_keystroke_recommendation(predictor: MLXPinyinPredictor)
     )
     texts = [c["text"] for c in res["candidates"]]
     print("[proactive 1st-keystroke 'sh']:", texts, f"({res['latency_ms']}ms)")
-    # Position #1 (Space bar) MUST stay exact-length (1 char) so Space never accidentally dumps long AI phrases!
-    assert len(texts[0]) == 1, f"Position #1 must stay exact 1-char match, got {texts}"
-    assert any("输入" in t for t in texts[1:3]), f"Expected '输入'/'输入法' at #2/#3 for 'sh', got {texts}"
+    # With Scheme 1 confidence-tiered promotion, ultra-high-confidence proactive AI ('输入'/'输入法')
+    # can claim Position #1 directly when context strongly predicts it!
+    assert "输入" in texts[0], f"Expected ultra-high-confidence '输入'/'输入法' at #1 for 'sh', got {texts}"
+    assert res["candidates"][0].get("llm_logp") is not None and res["candidates"][0]["llm_logp"] >= -1.2
     assert any("输入法" in t for t in texts[:6]), f"Expected '输入法' in top-6 for 'sh', got {texts}"
 
     # Single-letter Xiaohe 1st keystroke with strong context (`产品评审` + `h` -> `会`/`会议` in top-2!)
@@ -100,10 +101,10 @@ def test_proactive_first_keystroke_recommendation(predictor: MLXPinyinPredictor)
     )
     texts_h = [c["text"] for c in res_h["candidates"]]
     print("[proactive 1-letter 'h' after 产品评审]:", texts_h)
-    # Position #1 (Space bar) MUST be exact 1-char `会` (never a longer AI phrase!),
-    # while `会议` (AI推荐) sits 1 tap away at #2!
-    assert texts_h[0] == "会", f"Expected exact 1-char 会 at #1 (Space), got {texts_h}"
-    assert "会议" in texts_h[1:3], f"Expected proactive 会议 at #2/#3, got {texts_h}"
+    # High-confidence context match (`会` / `会议`) must occupy top-2 slots!
+    assert texts_h[0] in ("会", "会议"), f"Expected 会 or 会议 at #1 after 产品评审, got {texts_h}"
+    assert {"会", "会议"}.issubset(set(texts_h[:3])), f"Expected both 会 and 会议 in top-3, got {texts_h}"
+    assert res_h["candidates"][0].get("llm_logp") is not None
 
     # Single-letter with empty context (`j`) must keep everyday high-freq `就` at #1!
     res_empty_j = predictor.predict_pinyin(
@@ -124,6 +125,7 @@ def test_proactive_first_keystroke_recommendation(predictor: MLXPinyinPredictor)
     texts_j = [c["text"] for c in res_empty_j["candidates"]]
     print("[empty-context 1-letter 'j']:", texts_j)
     assert texts_j[0] == "就", f"Expected 就 #1 for empty-context j, got {texts_j}"
+    assert all(c.get("llm_logp") is None for c in res_empty_j["candidates"]), "Empty context must not emit llm_logp"
 
 
 def test_context_disambiguates_same_pinyin(predictor: MLXPinyinPredictor) -> None:
@@ -422,7 +424,8 @@ def test_english_continuous_next_word_prediction_with_trailing_space(predictor: 
     assert r2["kv_cache_hit"] is True
     assert len(preds2) >= 3
 
-    # 3. Default all next-word recommendations to lowercase (unless user explicitly types uppercase)
+    # 3. Default ordinary next-word recommendations to lowercase while preserving always-capitalized proper nouns (`I`, `Friday`, etc.)
+    from predictor import ALWAYS_CAPITALIZED_ENGLISH
     r3 = predictor.predict_next(
         task_id="task_en_chain_cap",
         context="It works well. ",
@@ -432,7 +435,23 @@ def test_english_continuous_next_word_prediction_with_trailing_space(predictor: 
     preds3 = [p["text"] for p in r3["predictions"]]
     print("[english next after 'It works well. ']:", preds3)
     assert len(preds3) >= 2
-    assert all(p == p.lower() for p in preds3), f"Expected all lowercase English recs by default, got {preds3}"
+    assert all(
+        p == p.lower() or p == ALWAYS_CAPITALIZED_ENGLISH.get(p.lower())
+        for p in preds3
+    ), f"Expected lowercase (or always-capitalized proper noun) English recs by default, got {preds3}"
+
+    # 3b. Always-capitalized proper noun next-word recommendation (e.g. Friday / Monday after "See you on ")
+    r_day = predictor.predict_next(
+        task_id="task_en_day",
+        context="See you on ",
+        max_results=6,
+        english_mode=True,
+    )
+    day_preds = [p["text"] for p in r_day["predictions"]]
+    print("[english next after 'See you on ']:", day_preds)
+    for dp in day_preds:
+        if dp.lower() in ALWAYS_CAPITALIZED_ENGLISH:
+            assert dp == ALWAYS_CAPITALIZED_ENGLISH[dp.lower()], f"Expected canonical capitalization for {dp}"
 
     # 4. Exact complete typed word (`be`) MUST stay #1 ahead of longer prefix completions (`before`, `because`)!
     r_be = predictor.predict_pinyin(

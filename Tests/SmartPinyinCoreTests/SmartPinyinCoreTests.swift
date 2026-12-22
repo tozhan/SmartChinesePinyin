@@ -236,25 +236,44 @@ final class SmartPinyinCoreTests: XCTestCase {
             persistSettings: false
         )
 
-        // Part A: Chinese mode must NEVER surface English candidates (even with English words in context!)
+        // Part A: Chinese mode supports basic inline English input & inference while protecting Chinese #1!
         engine.syncSurroundingPrefix("我们使用 DES 和 lldb-rpc-server 排查")
         for ch in "de" {
             XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
         }
         XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "的")
-        XCTAssertFalse(
-            engine.currentSnapshot.candidates.contains(where: { $0.source == .english || $0.source == .llmEnglish }),
-            "Chinese mode must not include English candidates"
+        XCTAssertTrue(
+            engine.currentSnapshot.candidates.contains(where: { $0.text.lowercased() == "des" && $0.annotation == "任务词" }),
+            "Chinese mode should still surface task-context English word as secondary candidate without displacing '的'"
         )
         XCTAssertEqual(engine.handle(.escape), .handled)
 
+        // Lowercase non-pinyin English word in Chinese mode (`python`) surfaces directly at #1
         for ch in "python" {
             XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
         }
-        XCTAssertFalse(
-            engine.currentSnapshot.candidates.contains(where: { $0.source == .english || $0.source == .llmEnglish }),
-            "Chinese mode must not include English candidates for 'python'"
-        )
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "python")
+        XCTAssertEqual(engine.handle(.escape), .handled)
+
+        // Task-context identifier in Chinese mode (`lld` -> `lldb-rpc-server`)
+        for ch in "lld" {
+            XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
+        }
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "lldb-rpc-server")
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.annotation, "任务词")
+        XCTAssertEqual(engine.handle(.escape), .handled)
+
+        // Uppercase / CamelCase inline English in Chinese mode (`Cac` -> `Cache`, `macO` -> `macOS`)
+        for ch in "Cac" {
+            XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
+        }
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "Cache")
+        XCTAssertEqual(engine.handle(.space), .commit(" Cache"))
+
+        for ch in "macO" {
+            XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
+        }
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "macOS")
         XCTAssertEqual(engine.handle(.escape), .handled)
 
         // Part B: Switch to English mode (Shift) -> full English candidate selection (common words + task context + AI·EN)!
@@ -293,6 +312,16 @@ final class SmartPinyinCoreTests: XCTestCase {
         XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "lldb-rpc-server")
         XCTAssertEqual(engine.currentSnapshot.candidates.first?.annotation, "任务词")
         XCTAssertEqual(engine.handle(.space), .commit(" lldb-rpc-server "))
+
+        // 5. In English mode, pressing Tab while composing commits Candidate #1 (+ trailing space) instead of cycling!
+        engine.clearCurrentTaskContext()
+        for ch in "pyth" {
+            XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
+        }
+        let firstPyth = engine.currentSnapshot.candidates.first?.text ?? ""
+        XCTAssertEqual(firstPyth.lowercased(), "python")
+        XCTAssertEqual(engine.handle(.tab), .commit(firstPyth + " "))
+        XCTAssertEqual(engine.currentSnapshot.mode, .hidden)
 
         // 5. LLM AI·EN merging in English mode: complete word `per` stays #1, while prefix `perf` leads with AI·EN `performance`
         engine.clearCurrentTaskContext()
@@ -772,6 +801,13 @@ final class SmartPinyinCoreTests: XCTestCase {
         // 5. Normal Chinese + English chat passes through untouched
         let normal = "今天下午三点评审一下本地输入法的新版本发布排期，帮我 review 一下 PR"
         XCTAssertEqual(SensitiveTextRedactor.redact(normal), normal)
+
+        // 6. Markdown link URLs & bare URLs are stripped cleanly while keeping readable anchor labels & trailing space!
+        let mdInput = "参考 [架构年度规划](https://bytedance.feishu.cn/docx/AbCdEf1234567890?from=wiki) 以及 https://example.com/very/long/path/report.html 的结论 "
+        let mdClean = SensitiveTextRedactor.redactPreservingBoundary(mdInput)
+        XCTAssertTrue(mdClean.contains("架构年度规划"), "Markdown link title must survive: \(mdClean)")
+        XCTAssertFalse(mdClean.contains("https://"), "Raw URLs must be stripped from LLM context: \(mdClean)")
+        XCTAssertTrue(mdClean.hasSuffix(" "), "Trailing whitespace boundary must be preserved: '\(mdClean)'")
     }
 
     func testChatBackgroundContextAndSecureFieldLockdown() {
@@ -1927,6 +1963,324 @@ final class SmartPinyinCoreTests: XCTestCase {
         }
         XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "捯饬")
         _ = engine.handle(.escape)
+
+        // Verify expanded modern English vocabulary (~100k words via wordfreq) covers medical/academic
+        // multi-token words (`rheumatic`, `rheumatoid`, `rheumatism`, `cardiovascular`, `ubiquitous`, `don't`)
+        // while keeping archaic 1934 Webster fossils (`codeclination`, `codecree`) excluded!
+        engine.setChineseMode(false)
+        for ch in "rheum" {
+            _ = engine.handle(.character(String(ch)))
+        }
+        let rheumTop = engine.currentSnapshot.candidates.prefix(5).map(\.text)
+        XCTAssertTrue(rheumTop.contains("rheumatic"), "Expected 'rheumatic' in top-5 for 'rheum', got \(rheumTop)")
+        XCTAssertTrue(rheumTop.contains("rheumatoid"), "Expected 'rheumatoid' in top-5 for 'rheum', got \(rheumTop)")
+        XCTAssertTrue(rheumTop.contains("rheumatism"), "Expected 'rheumatism' in top-5 for 'rheum', got \(rheumTop)")
+        _ = engine.handle(.escape)
+
+        XCTAssertTrue(store.hasExactEnglishWord("rheumatic"))
+        XCTAssertTrue(store.hasExactEnglishWord("ubiquitous"))
+        XCTAssertTrue(store.hasExactEnglishWord("cardiovascular"))
+        XCTAssertTrue(store.hasExactEnglishWord("don't"))
+        XCTAssertFalse(store.hasExactEnglishWord("codeclination"), "Archaic Webster fossil must stay excluded")
+        XCTAssertFalse(store.hasExactEnglishWord("codecree"), "Archaic Webster fossil must stay excluded")
+    }
+
+    func testChineseModeNumericDotConvertsPeriodBetweenDigitsToAsciiPoint() {
+        var settings = SmartPinyinSettings()
+        settings.enableLLMPrediction = false
+        settings.enableNextInputPrediction = false
+        settings.isFullWidthPunctuation = true
+        settings.scheme = .fullPinyin
+
+        let engine = InputEngine(
+            lexicon: LexiconStore(userDBPath: nil),
+            contextStore: TaskContextStore(),
+            settings: settings,
+            persistSettings: false
+        )
+        engine.activateTask(id: "numeric_dot_test")
+
+        // 1. Typing `.` directly after a digit (`2` + `.` + `3` -> `2.3`) immediately emits ASCII `.`!
+        XCTAssertEqual(engine.handle(.character("2")), .passThrough)
+        XCTAssertEqual(engine.handle(.character(".")), .commit("."))
+        XCTAssertEqual(engine.currentSnapshot.mode, .hidden)
+        XCTAssertEqual(engine.handle(.character("3")), .passThrough)
+
+        // 2. Multi-segment version / IP address (`192.168.1.1`) & numbered list (`1. `) work directly without extra Space!
+        engine.resetImmediateAutoSpaceBoundary()
+        for ch in "192" { XCTAssertEqual(engine.handle(.character(String(ch))), .passThrough) }
+        XCTAssertEqual(engine.handle(.character(".")), .commit("."))
+        for ch in "168" { XCTAssertEqual(engine.handle(.character(String(ch))), .passThrough) }
+        XCTAssertEqual(engine.handle(.character(".")), .commit("."))
+        XCTAssertEqual(engine.handle(.character("1")), .passThrough)
+        XCTAssertEqual(engine.handle(.character(".")), .commit("."))
+        XCTAssertEqual(engine.handle(.character("1")), .passThrough)
+
+        // 3. Surrounding context ending in a digit (`一共2` + `.`) also emits ASCII `.`!
+        engine.syncSurroundingPrefix("一共2")
+        XCTAssertEqual(engine.handle(.character(".")), .commit("."))
+        XCTAssertEqual(engine.currentSnapshot.mode, .hidden)
+
+        // 4. Typing `.` after Chinese text (NOT a digit) still commits `。` immediately without popping up a panel!
+        engine.syncSurroundingPrefix("今天天气不错")
+        XCTAssertEqual(engine.handle(.character(".")), .commit("。"))
+        XCTAssertEqual(engine.currentSnapshot.mode, .hidden)
+
+        // 5. Typing `.` while composing Chinese still commits candidate + Chinese `。`!
+        engine.syncSurroundingPrefix("")
+        for ch in "nihao" { XCTAssertEqual(engine.handle(.character(String(ch))), .handled) }
+        XCTAssertEqual(engine.handle(.character(".")), .commit("你好。"))
+
+        // 6. Regression guard: a stale async AX snapshot captured BEFORE typing `2` arriving right before `.`
+        //    must NEVER wipe `immediateAutoSpaceTail` or turn `2.` back into `2。`!
+        engine.syncSurroundingPrefix("")
+        let genBeforeDigit = engine.userEditGeneration
+        XCTAssertEqual(engine.handle(.character("2")), .passThrough)
+        engine.applyWindowContext(
+            WindowContextSnapshot(
+                bundleId: "numeric_dot_test",
+                isSecureInput: false,
+                focusedInputPrefix: "",
+                chatBackgroundContext: "[New Week]",
+                windowTitle: "New Week"
+            ),
+            hasIMKitSurroundingText: false,
+            expectedEditGeneration: genBeforeDigit
+        )
+        XCTAssertEqual(engine.handle(.character(".")), .commit("."), "Stale async AX snapshot must never clobber freshly typed digit before '.'")
+    }
+
+    func testObsidianHeaderUnverifiedAXFallbackNeverInsertsLeadingAutoSpace() {
+        var settings = SmartPinyinSettings()
+        settings.enableLLMPrediction = false
+        settings.enableNextInputPrediction = false
+        settings.autoSpaceBetweenZhAndEn = true
+        settings.scheme = .fullPinyin
+
+        let engine = InputEngine(
+            lexicon: LexiconStore(userDBPath: nil),
+            contextStore: TaskContextStore(),
+            settings: settings,
+            persistSettings: false
+        )
+        engine.activateTask(id: "md.obsidian")
+
+        // 1. Unverified Tier-3 AX fallback (e.g. Obsidian CodeMirror editor ending in English word without caret offset):
+        //    MUST enrich LLM context while NEVER inserting a spurious leading space before Chinese in a new Header!
+        engine.applyWindowContext(WindowContextSnapshot(
+            bundleId: "md.obsidian",
+            isSecureInput: false,
+            focusedInputPrefix: "New Week\nReview Sandbox",
+            hasVerifiedCaretPosition: false,
+            chatBackgroundContext: "[New Week]",
+            windowTitle: "New Week"
+        ))
+        XCTAssertGreaterThan(engine.currentSnapshot.llmContextLength, 10)
+        for ch in "nihao" { XCTAssertEqual(engine.handle(.character(String(ch))), .handled) }
+        XCTAssertEqual(engine.handle(.space), .commit("你好"), "Unverified AX fallback must NEVER prepend a space in Obsidian headers!")
+
+        // 2. Paragraph-start `loc == 0` preceding-sibling context terminated by `\n`:
+        //    MUST NOT prepend a space on the new Header line!
+        engine.applyWindowContext(WindowContextSnapshot(
+            bundleId: "md.obsidian",
+            isSecureInput: false,
+            focusedInputPrefix: "New Week\n",
+            hasVerifiedCaretPosition: true,
+            chatBackgroundContext: "[New Week]",
+            windowTitle: "New Week"
+        ))
+        for ch in "nihao" { XCTAssertEqual(engine.handle(.character(String(ch))), .handled) }
+        XCTAssertEqual(engine.handle(.space), .commit("你好"), "Newline-terminated sibling paragraph must NEVER prepend a space!")
+
+        // 3. Verified same-line English caret (`使用 Swift` + Chinese): genuine auto-spacing still works!
+        //    Even when AX reports an English-ending prefix (`hasVerifiedCaretPosition: true`) in Obsidian
+        //    (e.g. Chromium `<div>` concatenation without `\n` before a Header), AX must NEVER inject a leading space!
+        engine.resetImmediateAutoSpaceBoundary()
+        engine.applyWindowContext(WindowContextSnapshot(
+            bundleId: "md.obsidian",
+            isSecureInput: false,
+            focusedInputPrefix: "使用 Swift",
+            hasVerifiedCaretPosition: true,
+            chatBackgroundContext: "[New Week]",
+            windowTitle: "New Week"
+        ))
+        for ch in "nihao" { XCTAssertEqual(engine.handle(.character(String(ch))), .handled) }
+        XCTAssertEqual(engine.handle(.space), .commit("你好"), "External AX prefix must NEVER inject a phantom leading space after cursor jump/click!")
+
+        // 4. Focus/click IMKit sync (`updateAutoSpaceBoundary: false`) enriches LLM context without adding a leading space!
+        engine.resetImmediateAutoSpaceBoundary()
+        engine.syncSurroundingPrefix("New Week", updateAutoSpaceBoundary: false)
+        XCTAssertEqual(engine.currentSnapshot.taskContextLength, 8)
+        for ch in "nihao" { XCTAssertEqual(engine.handle(.character(String(ch))), .handled) }
+        XCTAssertEqual(engine.handle(.space), .commit("你好"), "Click/focus IMKit sync must not inject a leading space in Obsidian headers!")
+
+        // 5. Continuous local same-line typing (`Swift` -> `你好`) STILL auto-spaces cleanly!
+        engine.resetImmediateAutoSpaceBoundary()
+        for ch in "Swift" { XCTAssertEqual(engine.handle(.character(String(ch))), .handled) }
+        XCTAssertEqual(engine.handle(.enter), .commit("Swift"))
+        for ch in "nihao" { XCTAssertEqual(engine.handle(.character(String(ch))), .handled) }
+        XCTAssertEqual(engine.handle(.space), .commit(" 你好"), "Continuous local English -> Chinese typing must still auto-space!")
+    }
+
+    func testLLMCandidateStabilityGuardPreventsBaitAndSwitchOnSlowOrSelectedComposing() {
+        var settings = SmartPinyinSettings()
+        settings.enableLLMPrediction = false
+        settings.enableNextInputPrediction = false
+        settings.scheme = .fullPinyin
+
+        let engine = InputEngine(
+            lexicon: LexiconStore(userDBPath: nil),
+            contextStore: TaskContextStore(),
+            settings: settings,
+            persistSettings: false
+        )
+        engine.activateTask(id: "stability_guard_test")
+
+        for ch in "yi" { XCTAssertEqual(engine.handle(.character(String(ch))), .handled) }
+        let beforeTop3 = Array(engine.mergedCandidates.prefix(3).map(\.text))
+        XCTAssertEqual(beforeTop3.count, 3)
+
+        // Simulate an LLM response that tries to push an AI phrase into slot #1-#3 while `freezeTopCount == 3`
+        // (medium-latency arrival 180ms..650ms after last keystroke): slots #1-#3 MUST keep their exact word order,
+        // while preserving any LLM `AI` badge on frozen words and surfacing `AI推荐` in slots #4+!
+        let llmItems: [LLMClient.PredictedItem] = [
+            LLMClient.PredictedItem(text: beforeTop3[0], pinyin: "yi", score: 15.5, source: "llm_reranked", consumedSyllables: 1, annotation: "AI"),
+            LLMClient.PredictedItem(text: "一直", pinyin: "yi'zhi", score: 15.0, source: "llm_generated", consumedSyllables: 1, annotation: "AI推荐"),
+            LLMClient.PredictedItem(text: "一般", pinyin: "yi'ban", score: 14.5, source: "llm_generated", consumedSyllables: 1, annotation: "AI推荐"),
+            LLMClient.PredictedItem(text: "意思", pinyin: "yi'si", score: 14.0, source: "llm_generated", consumedSyllables: 1, annotation: "AI推荐"),
+        ]
+        engine.mergeLLMCandidates(
+            llmItems,
+            rawInputLength: 2,
+            primarySpans: engine.currentSegmentations.first?.spans ?? [],
+            freezeTopCount: 3
+        )
+        let afterTop3 = Array(engine.mergedCandidates.prefix(3).map(\.text))
+        XCTAssertEqual(afterTop3, beforeTop3, "Top 3 candidates must stay frozen during medium-latency LLM arrival so user selection never changes!")
+        XCTAssertEqual(engine.mergedCandidates.first?.annotation, "AI", "Frozen #1 should retain its AI badge when LLM confirms it")
+        XCTAssertTrue(
+            engine.mergedCandidates.dropFirst(3).prefix(6).map(\.text).contains("一直"),
+            "AI recommendation should still surface safely in slots #4+ without hijacking #1-#3!"
+        )
+    }
+
+    func testGrid3x3DefaultLayoutMigrationAnd2DArrowNavigation() throws {
+        // 1. Fresh defaults use 3x3 grid with 9 candidates per page
+        let fresh = SmartPinyinSettings()
+        XCTAssertEqual(fresh.layout, .grid3x3)
+        XCTAssertEqual(fresh.pageSize, 9)
+
+        // 2. Legacy v1 UserDefaults saved with old horizontal default automatically upgrades once to 3x3 grid
+        let legacyHorizontal = """
+        {"scheme":"xiaohe","layout":"horizontal","pageSize":5}
+        """.data(using: .utf8)!
+        let migrated = try JSONDecoder().decode(SmartPinyinSettings.self, from: legacyHorizontal)
+        XCTAssertEqual(migrated.layout, .grid3x3)
+        XCTAssertEqual(migrated.pageSize, 9)
+        XCTAssertEqual(migrated.layoutVersion, 2)
+
+        // 3. Explicit v2 choice to switch back to horizontal is preserved
+        let explicitHorizontal = """
+        {"scheme":"xiaohe","layout":"horizontal","pageSize":6,"layoutVersion":2}
+        """.data(using: .utf8)!
+        let preserved = try JSONDecoder().decode(SmartPinyinSettings.self, from: explicitHorizontal)
+        XCTAssertEqual(preserved.layout, .horizontal)
+        XCTAssertEqual(preserved.pageSize, 6)
+
+        // 4. 2D arrow navigation across 3 rows x 3 columns (`0 1 2` / `3 4 5` / `6 7 8`) and page rollover
+        var settings = SmartPinyinSettings()
+        settings.enableLLMPrediction = false
+        settings.enableNextInputPrediction = false
+        settings.scheme = .fullPinyin
+        let engine = InputEngine(
+            lexicon: LexiconStore(userDBPath: nil),
+            contextStore: TaskContextStore(),
+            settings: settings,
+            persistSettings: false
+        )
+        for ch in "yi" { XCTAssertEqual(engine.handle(.character(String(ch))), .handled) }
+        XCTAssertEqual(engine.currentSnapshot.visibleCandidates.count, 9)
+        XCTAssertEqual(engine.currentSnapshot.selectedIndex, 0)
+
+        // Down moves +3 (row 0 col 0 -> row 1 col 0 -> row 2 col 0)
+        XCTAssertEqual(engine.handle(.arrowDown), .handled)
+        XCTAssertEqual(engine.currentSnapshot.selectedIndex, 3)
+        XCTAssertEqual(engine.handle(.arrowRight), .handled)
+        XCTAssertEqual(engine.currentSnapshot.selectedIndex, 4)
+        XCTAssertEqual(engine.handle(.arrowDown), .handled)
+        XCTAssertEqual(engine.currentSnapshot.selectedIndex, 7)
+        // Down from bottom row rolls over to next page same column (page 1, col 1 -> global index 10)
+        if engine.currentSnapshot.candidates.count > 10 {
+            XCTAssertEqual(engine.handle(.arrowDown), .handled)
+            XCTAssertEqual(engine.currentSnapshot.currentPage, 1)
+            XCTAssertEqual(engine.currentSnapshot.selectedIndex, 10)
+            // Up from top row of page 1 returns to bottom row col 1 of page 0 (index 7)
+            XCTAssertEqual(engine.handle(.arrowUp), .handled)
+            XCTAssertEqual(engine.currentSnapshot.currentPage, 0)
+            XCTAssertEqual(engine.currentSnapshot.selectedIndex, 7)
+        }
+        XCTAssertEqual(engine.handle(.arrowUp), .handled)
+        XCTAssertEqual(engine.currentSnapshot.selectedIndex, 4)
+
+        // 5. `llmContextLength` accurately reflects combined LLM inference context (typed + window background)
+        //    and immediately drops to 0 in secure/password fields!
+        XCTAssertEqual(engine.handle(.escape), .handled)
+        XCTAssertEqual(engine.currentSnapshot.llmContextLength, 0)
+        engine.syncSurroundingPrefix("今天讨论项目方案")
+        XCTAssertEqual(engine.currentSnapshot.taskContextLength, 8)
+        XCTAssertEqual(engine.currentSnapshot.llmContextLength, 8)
+        engine.applyWindowContext(WindowContextSnapshot(
+            bundleId: "default",
+            isSecureInput: false,
+            focusedInputPrefix: nil,
+            chatBackgroundContext: "[聊天] 下周发布新版本",
+            windowTitle: "产品群"
+        ))
+        XCTAssertGreaterThan(engine.currentSnapshot.llmContextLength, 8)
+
+        // Clicking into a different conversation inside the same app (empty input box + new chat messages)
+        // clears stale typed text from the old thread while loading the new conversation's context silently!
+        engine.applyWindowContext(WindowContextSnapshot(
+            bundleId: "default",
+            isSecureInput: false,
+            focusedInputPrefix: "",
+            chatBackgroundContext: "[技术评审] 排查一下数据库慢查询原因",
+            windowTitle: "技术评审"
+        ))
+        XCTAssertEqual(engine.currentSnapshot.taskContextLength, 0)
+        XCTAssertGreaterThan(engine.currentSnapshot.llmContextLength, 10)
+        XCTAssertEqual(engine.currentSnapshot.mode, .hidden, "Silent cursor-click context refresh must never pop up UI")
+
+        // Placing cursor mid-paragraph via AX focusedInputPrefix immediately updates both typed & LLM context lengths
+        engine.applyWindowContext(WindowContextSnapshot(
+            bundleId: "default",
+            isSecureInput: false,
+            focusedInputPrefix: "我们准备把索引优化一下，",
+            chatBackgroundContext: "[技术评审] 排查一下数据库慢查询原因",
+            windowTitle: "技术评审"
+        ))
+        XCTAssertEqual(engine.currentSnapshot.taskContextLength, 12)
+        XCTAssertGreaterThan(engine.currentSnapshot.llmContextLength, 25)
+        XCTAssertTrue(engine.currentSnapshot.llmContextPreview.contains("我们准备把索引优化一下"))
+        XCTAssertTrue(engine.currentSnapshot.llmContextPreview.contains("数据库慢查询原因"))
+
+        // Overlapping snippets already inside typed text must NOT be double-counted via windowBackground!
+        engine.applyWindowContext(WindowContextSnapshot(
+            bundleId: "default",
+            isSecureInput: false,
+            focusedInputPrefix: "权限：MAC 和 DAC 策略\nReview Sandbox 方案\n这是一个测试用例示例",
+            chatBackgroundContext: "权限：MAC 和 DAC 策略 | Review Sandbox 方案 | 这是一个测试用例示例",
+            windowTitle: "New Week"
+        ))
+        XCTAssertEqual(
+            engine.currentSnapshot.llmContextLength,
+            engine.currentSnapshot.taskContextLength,
+            "Duplicate document lines in windowBackground must be deduplicated instead of double-counted!"
+        )
+
+        engine.setSecureFieldActive(true)
+        XCTAssertEqual(engine.currentSnapshot.llmContextLength, 0)
+        XCTAssertEqual(engine.currentSnapshot.llmContextPreview, "")
     }
 
     func testMultiSyllableRollbackAndLLMMergeNeverBuriesDominantWord() throws {
@@ -2085,23 +2439,51 @@ final class SmartPinyinCoreTests: XCTestCase {
         XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "cache")
         _ = engine.handle(.escape)
 
-        engine.syncSurroundingPrefix("Done! ")
-        _ = engine.handle(.character("i"))
-        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "i")
+        // 2b. Unambiguous always-capitalized English words (`Friday`, `Monday`, `January`, `English`,
+        //     `China`, `Christmas`, `I`, `I'm`, `Google`, `macOS`, `MacBook`) ARE default-capitalized
+        //     even when typed in lowercase, while ambiguous words (`may`, `march`) stay lowercase!
+        engine.syncSurroundingPrefix("See you on ")
+        for ch in "fri" { _ = engine.handle(.character(String(ch))) }
+        XCTAssertTrue(
+            engine.currentSnapshot.candidates.prefix(5).map(\.text).contains("Friday"),
+            "Expected 'Friday' capitalized when typing 'fri', got \(engine.currentSnapshot.candidates.prefix(5).map(\.text))"
+        )
         _ = engine.handle(.escape)
 
-        // 3. Lowercase acronyms/brands (`api`, `be`, `mac`, `google`) stay lowercase when user did not type uppercase
+        for ch in "friday" { _ = engine.handle(.character(String(ch))) }
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "Friday")
+        _ = engine.handle(.escape)
+
+        engine.syncSurroundingPrefix("Done! ")
+        _ = engine.handle(.character("i"))
+        XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "I")
+        _ = engine.handle(.escape)
+
+        XCTAssertEqual(InputEngine.applyEnglishCasing("friday", rawInput: "fri"), "Friday")
+        XCTAssertEqual(InputEngine.applyEnglishCasing("monday", rawInput: "mon"), "Monday")
+        XCTAssertEqual(InputEngine.applyEnglishCasing("january", rawInput: "jan"), "January")
+        XCTAssertEqual(InputEngine.applyEnglishCasing("english", rawInput: "eng"), "English")
+        XCTAssertEqual(InputEngine.applyEnglishCasing("chinese", rawInput: "chi"), "Chinese")
+        XCTAssertEqual(InputEngine.applyEnglishCasing("christmas", rawInput: "chr"), "Christmas")
+        XCTAssertEqual(InputEngine.applyEnglishCasing("i'm", rawInput: "i'm"), "I'm")
+        XCTAssertEqual(InputEngine.applyEnglishCasing("google", rawInput: "goo"), "Google")
+        XCTAssertEqual(InputEngine.applyEnglishCasing("macos", rawInput: "mac"), "macOS")
+        XCTAssertEqual(InputEngine.applyEnglishCasing("macbook", rawInput: "mac"), "MacBook")
+        // Ambiguous words like `may` and `march` must remain lowercase unless user types uppercase!
+        XCTAssertEqual(InputEngine.applyEnglishCasing("may", rawInput: "may"), "may")
+        XCTAssertEqual(InputEngine.applyEnglishCasing("march", rawInput: "mar"), "march")
+
+        // 3. Ordinary lowercase words & generic acronyms (`api`, `be`, `memory`, `the`) stay lowercase when user did not type uppercase
         engine.syncSurroundingPrefix("call the ")
         for ch in "api" { _ = engine.handle(.character(String(ch))) }
         XCTAssertEqual(engine.currentSnapshot.candidates.first?.text, "api")
         _ = engine.handle(.escape)
 
         for ch in "mac" { _ = engine.handle(.character(String(ch))) }
-        XCTAssertTrue(engine.currentSnapshot.candidates.map(\.text).contains("macos"))
+        XCTAssertTrue(engine.currentSnapshot.candidates.map(\.text).contains("macOS"))
         _ = engine.handle(.escape)
 
         XCTAssertEqual(InputEngine.applyEnglishCasing("BE", rawInput: "be"), "be")
-        XCTAssertEqual(InputEngine.applyEnglishCasing("Google", rawInput: "goo"), "google")
         XCTAssertEqual(InputEngine.applyEnglishCasing("Memory", rawInput: "mem"), "memory")
         XCTAssertEqual(InputEngine.applyEnglishCasing("The", rawInput: "the"), "the")
 
@@ -2316,5 +2698,151 @@ final class SmartPinyinCoreTests: XCTestCase {
             "Exact complete word 'be' must always stay #1 ahead of 'before', got \(engine.mergedCandidates.prefix(5).map(\.text))"
         )
         _ = engine.handle(.escape)
+    }
+
+    func testConfidenceTieredAICandidatePromotionAndLayeredFreeze() throws {
+        let projectRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let dbPath = projectRoot.appendingPathComponent("data/lexicon.sqlite").path
+        guard FileManager.default.fileExists(atPath: dbPath) else {
+            throw XCTSkip("lexicon.sqlite not present")
+        }
+
+        let store = LexiconStore(lexiconPath: dbPath, userDBPath: nil)
+        var settings = SmartPinyinSettings()
+        settings.enableLLMPrediction = false
+        settings.enableNextInputPrediction = false
+        settings.pageSize = 9
+        settings.scheme = .fullPinyin
+
+        let engine = InputEngine(lexicon: store, settings: settings, persistSettings: false)
+        engine.activateTask(id: "confidence_tier_test")
+
+        // 1. Multi-syllable (`shijian`):
+        //    - Ultra-high-confidence (`llmLogp >= -1.2`) `AI推荐` claims #1 when fast (`freezeTopCount == 0`).
+        //    - High-confidence (`-2.5 <= llmLogp < -1.2`) `AI推荐` lands right at #3 (after ultra-high #1 & exact #2),
+        //      NOT buried in the #4/#8 auxiliary jail!
+        //    - Ordinary (`llmLogp < -2.5`) `AI推荐` stays in the #4 auxiliary quota slot.
+        for ch in "shijian" { _ = engine.handle(.character(String(ch))) }
+        let offlineFirst = engine.mergedCandidates[0].text
+        let multiLLM: [LLMClient.PredictedItem] = [
+            LLMClient.PredictedItem(text: "时间安排", pinyin: "shi'jian'an'pai", score: 13.8, source: "llm_generated", consumedSyllables: 2, annotation: "AI推荐", llmLogp: -0.82),
+            LLMClient.PredictedItem(text: "时间", pinyin: "shi'jian", score: 13.1, source: "llm_reranked", consumedSyllables: 2, annotation: "AI", llmLogp: -1.05),
+            LLMClient.PredictedItem(text: "时间节点", pinyin: "shi'jian'jie'dian", score: 11.4, source: "llm_generated", consumedSyllables: 2, annotation: "AI推荐", llmLogp: -1.85),
+            LLMClient.PredictedItem(text: "事件", pinyin: "shi'jian", score: 10.2, source: "llm_reranked", consumedSyllables: 2, annotation: nil, llmLogp: -4.10),
+            LLMClient.PredictedItem(text: "时间管理", pinyin: "shi'jian'guan'li", score: 9.5, source: "llm_generated", consumedSyllables: 2, annotation: "AI推荐", llmLogp: -3.20),
+        ]
+        engine.mergeLLMCandidates(
+            multiLLM,
+            rawInputLength: engine.rawInput.count,
+            primarySpans: engine.currentSegmentations.first?.spans ?? [],
+            freezeTopCount: 0
+        )
+        let top5 = Array(engine.mergedCandidates.prefix(5).map(\.text))
+        XCTAssertEqual(top5[0], "时间安排", "Ultra-high-conf AI推荐 must reach #1 on fast arrival, got \(top5)")
+        XCTAssertEqual(top5[1], "时间", "Exact AI match should follow at #2, got \(top5)")
+        XCTAssertEqual(top5[2], "时间节点", "High-conf AI推荐 (-1.85) should land at #3 instead of #4/#8, got \(top5)")
+        XCTAssertEqual(top5[3], "时间管理", "Ordinary AI推荐 (-3.20) should keep the #4 auxiliary slot, got \(top5)")
+        _ = engine.handle(.escape)
+
+        // 2. Layered stability guard (`freezeTopCount == 1`, medium latency 240ms..480ms):
+        //    #1 stays locked to offline first word (protecting Space bar!), while ultra-high-conf `时间安排`
+        //    immediately surfaces at #2 instead of being trapped at #4+!
+        for ch in "shijian" { _ = engine.handle(.character(String(ch))) }
+        engine.mergeLLMCandidates(
+            multiLLM,
+            rawInputLength: engine.rawInput.count,
+            primarySpans: engine.currentSegmentations.first?.spans ?? [],
+            freezeTopCount: 1
+        )
+        let mediumTop4 = Array(engine.mergedCandidates.prefix(4).map(\.text))
+        XCTAssertEqual(mediumTop4[0], offlineFirst, "Medium-latency freezeTopCount=1 must lock #1 against Space-bar flash")
+        XCTAssertEqual(mediumTop4[1], "时间安排", "Ultra-high-conf AI推荐 must immediately take #2 when #1 is frozen, got \(mediumTop4)")
+        XCTAssertEqual(mediumTop4[2], "时间节点", "High-conf AI推荐 must take #3 when #1 is frozen, got \(mediumTop4)")
+        _ = engine.handle(.escape)
+
+        // 3. Single-syllable incomplete initial (`sh`):
+        //    Ultra-high-conf `输入法` (`-0.72`) claims #1; high-conf `输入` (`-1.75`) lands in #2/#3!
+        engine.setScheme(.fullPinyin)
+        for ch in "sh" { _ = engine.handle(.character(String(ch))) }
+        let singleLLM: [LLMClient.PredictedItem] = [
+            LLMClient.PredictedItem(text: "输入法", pinyin: "shu'ru'fa", score: 13.6, source: "llm_generated", consumedSyllables: 1, annotation: "AI推荐", llmLogp: -0.72),
+            LLMClient.PredictedItem(text: "输", pinyin: "shu", score: 12.2, source: "llm_reranked", consumedSyllables: 1, annotation: "AI", llmLogp: -1.10),
+            LLMClient.PredictedItem(text: "输入", pinyin: "shu'ru", score: 11.5, source: "llm_generated", consumedSyllables: 1, annotation: "AI推荐", llmLogp: -1.75),
+            LLMClient.PredictedItem(text: "是", pinyin: "shi", score: 9.2, source: "llm_reranked", consumedSyllables: 1, annotation: nil, llmLogp: -5.20),
+        ]
+        engine.mergeLLMCandidates(
+            singleLLM,
+            rawInputLength: engine.rawInput.count,
+            primarySpans: engine.currentSegmentations.first?.spans ?? [],
+            freezeTopCount: 0
+        )
+        let shTop4 = Array(engine.mergedCandidates.prefix(4).map(\.text))
+        XCTAssertEqual(shTop4[0], "输入法", "Ultra-high-conf proactive AI '输入法' should reach #1 for 'sh', got \(shTop4)")
+        XCTAssertEqual(shTop4[1], "输", "Exact ultra-high-conf '输' should sit at #2, got \(shTop4)")
+        XCTAssertEqual(shTop4[2], "输入", "High-conf '输入' should land at #3, got \(shTop4)")
+        _ = engine.handle(.escape)
+    }
+
+    func testChineseModeTabCommitsSelectedOrFirstCandidateWhileComposing() {
+        var settings = SmartPinyinSettings()
+        settings.enableLLMPrediction = false
+        settings.enableNextInputPrediction = false
+        settings.scheme = .fullPinyin
+
+        let engine = InputEngine(
+            lexicon: LexiconStore(userDBPath: nil),
+            contextStore: TaskContextStore(),
+            settings: settings,
+            persistSettings: false
+        )
+        engine.activateTask(id: "zh_tab_commit_test")
+
+        for ch in "nihao" {
+            XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
+        }
+        XCTAssertTrue(engine.currentSnapshot.isChineseMode)
+        XCTAssertEqual(engine.currentSnapshot.mode, .composing)
+        let firstWord = engine.currentSnapshot.candidates.first?.text ?? ""
+        XCTAssertEqual(firstWord, "你好")
+        XCTAssertEqual(engine.handle(.tab), .commit("你好"))
+        XCTAssertEqual(engine.currentSnapshot.mode, .hidden)
+    }
+
+    func testFocusSwitchCommitCurrentCompositionHonorsSelectionAndIsIdempotent() {
+        var settings = SmartPinyinSettings()
+        settings.enableLLMPrediction = false
+        settings.enableNextInputPrediction = false
+        settings.scheme = .fullPinyin
+
+        let engine = InputEngine(
+            lexicon: LexiconStore(userDBPath: nil),
+            contextStore: TaskContextStore(),
+            settings: settings,
+            persistSettings: false
+        )
+        engine.activateTask(id: "focus_commit_test")
+
+        // 1. Default first candidate commits cleanly on focus departure, and second call is a safe no-op.
+        for ch in "nihao" {
+            XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
+        }
+        XCTAssertEqual(engine.commitCurrentCompositionWithoutNextPredict(), .commit("你好"))
+        XCTAssertFalse(engine.isComposing)
+        XCTAssertEqual(engine.currentSnapshot.mode, .hidden)
+        XCTAssertEqual(engine.commitCurrentCompositionWithoutNextPredict(), .passThrough)
+
+        // 2. If user highlighted candidate #2 via arrow key before switching focus, commit the highlighted word!
+        for ch in "shi" {
+            XCTAssertEqual(engine.handle(.character(String(ch))), .handled)
+        }
+        XCTAssertGreaterThanOrEqual(engine.currentSnapshot.candidates.count, 2)
+        let secondWord = engine.currentSnapshot.candidates[1].text
+        XCTAssertEqual(engine.handle(.arrowRight), .handled)
+        XCTAssertEqual(engine.commitCurrentCompositionWithoutNextPredict(), .commit(secondWord))
+        XCTAssertFalse(engine.isComposing)
+        XCTAssertEqual(engine.currentSnapshot.mode, .hidden)
     }
 }

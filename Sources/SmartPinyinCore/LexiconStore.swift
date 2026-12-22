@@ -719,10 +719,32 @@ public final class LexiconStore: @unchecked Sendable {
 
         // Keep exact matches first, then favor shorter matching words blended with frequency & personal history
         // (e.g. `can`/`case`/`call` before `callback`, `pass`/`page`/`path` before `password`/`package`).
+        // Guardrail: never let an ultra-obscure tail entry (`maco` freq=669) hijack a 100x+ more frequent
+        // or explicit CamelCase match (`macO` -> `macOS` freq=420,000).
+        let hasInternalCamelCase = prefix.dropFirst().contains(where: \.isUppercase)
+        let topCompletionFreq = results
+            .filter { $0.pinyin != low && !$0.isNovelProbationary }
+            .map(\.freq)
+            .max() ?? 0
+        func isStrongExact(_ e: LexiconEntry) -> Bool {
+            guard e.pinyin == low && !e.isNovelProbationary else { return false }
+            if hasInternalCamelCase && !e.word.hasPrefix(prefix) {
+                return false
+            }
+            if !e.isUserWord && e.freq < 2500 && topCompletionFreq >= e.freq * 100 {
+                return false
+            }
+            return true
+        }
         results.sort { a, b in
-            let aExact = (a.pinyin == low) && !a.isNovelProbationary
-            let bExact = (b.pinyin == low) && !b.isNovelProbationary
+            let aExact = isStrongExact(a)
+            let bExact = isStrongExact(b)
             if aExact != bExact { return aExact }
+            if hasInternalCamelCase {
+                let aCamel = a.word.hasPrefix(prefix)
+                let bCamel = b.word.hasPrefix(prefix)
+                if aCamel != bCamel { return aCamel }
+            }
             if a.isNovelProbationary != b.isNovelProbationary { return !a.isNovelProbationary }
             let aExtra = Double(max(0, a.pinyin.count - low.count))
             let bExtra = Double(max(0, b.pinyin.count - low.count))

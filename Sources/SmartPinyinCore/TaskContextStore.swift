@@ -145,7 +145,7 @@ public final class TaskContextStore: @unchecked Sendable {
         if !windowTitle.isEmpty {
             ctx.lastWindowTitle = windowTitle
         }
-        let trimmedBg = background.count > 340 ? String(background.suffix(340)) : background
+        let trimmedBg = background.count > 420 ? String(background.suffix(420)) : background
         ctx.windowBackground = trimmedBg
         ctx.updatedAt = Date()
         tasks[activeTaskId] = ctx
@@ -208,14 +208,37 @@ public final class TaskContextStore: @unchecked Sendable {
             return trimmedBg + "\n"
         }
 
+        // Deduplicate any background snippets that already appear inside `typed` (prevents double-counting
+        // when an editor/web app exposes the same lines in both window background and focused input prefix).
+        let dedupedBg = Self.deduplicateBackground(bg, against: typed)
+        if dedupedBg.isEmpty {
+            return typed.count <= limit ? typed : String(typed.suffix(limit))
+        }
+
         // Reserve guaranteed room for the user's immediate typed text before the cursor
         let typedTail = typed.count <= limit ? typed : String(typed.suffix(limit))
         let remainingForBg = max(0, limit - typedTail.count - 1)
         if remainingForBg < 12 {
             return typedTail
         }
-        let bgSlice = bg.count <= remainingForBg ? bg : String(bg.suffix(remainingForBg))
+        let bgSlice = dedupedBg.count <= remainingForBg ? dedupedBg : String(dedupedBg.suffix(remainingForBg))
         return bgSlice + "\n" + typedTail
+    }
+
+    private static func deduplicateBackground(_ bg: String, against typed: String) -> String {
+        let segments = bg.components(separatedBy: " | ")
+        var kept: [String] = []
+        for seg in segments {
+            let trimmed = seg.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            // Keep bracketed window titles (`[New Week]`) unless verbatim inside typed;
+            // drop body snippets (>= 4 chars) already contained in `typed`.
+            if trimmed.count >= 4 && typed.contains(trimmed) {
+                continue
+            }
+            kept.append(trimmed)
+        }
+        return kept.joined(separator: " | ")
     }
 
     /// Short human-readable tail for displaying in the status bar / preferences preview.

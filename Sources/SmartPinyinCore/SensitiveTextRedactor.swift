@@ -40,6 +40,8 @@ public enum SensitiveTextRedactor {
         "消息", "联系人", "工作台", "文档", "日历", "云盘", "会议", "任务",
         "置顶", "免打扰", "已读", "未读", "回复", "转发", "撤回", "复制", "删除",
         "输入消息", "按 Enter 发送", "Type a message", "Message",
+        "Title Unavailable | Site Unreachable", "Title Unavailable", "Site Unreachable",
+        "飞书 - 登录",
     ]
 
     // Precompiled regex rules for high-speed redaction
@@ -75,6 +77,26 @@ public enum SensitiveTextRedactor {
         pattern: #"^(?:\d{1,2}:\d{2}(?::\d{2})?|\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?|\d{1,2}[-/月]\d{1,2}日?|(?:今天|昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天])\s*\d{0,2}:?\d{0,2}|[0-9]+\+?)$"#,
         options: []
     )
+    /// Replace Markdown links `[Title](https://...)` with just `Title` so long URLs never bloat LLM context.
+    private static let markdownLinkRegex = try! NSRegularExpression(
+        pattern: #"\[([^\]]{1,80})\]\((?:https?|ftp|file|obsidian|lark|feishu)://[^)\s]+\)"#,
+        options: [.caseInsensitive]
+    )
+    /// Strip raw URLs (`https://...`) that dilute semantic context and burn KV cache budget.
+    private static let bareURLRegex = try! NSRegularExpression(
+        pattern: #"(?:https?|ftp)://[^\s\)\]>\"'”’，。；！？]+"#,
+        options: [.caseInsensitive]
+    )
+
+    /// Strip low-value URL/Markdown-link noise while preserving readable link anchor titles and whitespace boundaries.
+    private static func stripURLNoise(_ input: String) -> String {
+        var out = input
+        let mdRange = NSRange(out.startIndex..., in: out)
+        out = markdownLinkRegex.stringByReplacingMatches(in: out, range: mdRange, withTemplate: "$1")
+        let urlRange = NSRange(out.startIndex..., in: out)
+        out = bareURLRegex.stringByReplacingMatches(in: out, range: urlRange, withTemplate: "")
+        return out
+    }
 
     public static func isBlockedApplication(bundleId: String?) -> Bool {
         guard let id = bundleId?.lowercased(), !id.isEmpty else { return false }
@@ -132,6 +154,7 @@ public enum SensitiveTextRedactor {
             let r = NSRange(text.startIndex..., in: text)
             text = regex.stringByReplacingMatches(in: text, range: r, withTemplate: "")
         }
+        text = stripURLNoise(text)
 
         // Collapse redundant whitespace left after redaction
         text = text.components(separatedBy: .whitespacesAndNewlines)
@@ -163,6 +186,7 @@ public enum SensitiveTextRedactor {
             let r = NSRange(text.startIndex..., in: text)
             text = regex.stringByReplacingMatches(in: text, range: r, withTemplate: "")
         }
+        text = stripURLNoise(text)
 
         // If the original prefix ended with whitespace, make sure the scrubbed prefix still ends with a space/newline
         if !trailingWS.isEmpty {

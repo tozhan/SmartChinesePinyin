@@ -78,6 +78,45 @@ ENGLISH_STOPWORDS_NEXT = {
     "they", "my", "your", "his", "her", "our", "their", "can", "will", "would", "could",
 }
 
+# Unambiguous English proper nouns & grammatical words that are ALWAYS capitalized
+# regardless of sentence position (mirrors Swift `InputEngine.alwaysCapitalizedEnglishWords`).
+_ALWAYS_CAPITALIZED_WORDS = (
+    "I", "I'm", "I've", "I'll", "I'd",
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+    "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays", "Sundays",
+    "January", "February", "April", "June", "July", "August",
+    "September", "October", "November", "December",
+    "Christmas", "Thanksgiving", "Halloween", "Easter",
+    "English", "Chinese", "Japanese", "Korean", "French", "German", "Spanish",
+    "Italian", "Russian", "Portuguese", "Arabic", "Hindi", "Mandarin", "Cantonese",
+    "American", "British", "European", "Asian", "African", "Australian", "Canadian",
+    "Indian", "Mexican", "Brazilian", "Vietnamese", "Thai", "Dutch", "Swedish",
+    "Norwegian", "Danish", "Finnish", "Greek", "Hebrew", "Latin", "Irish", "Scottish", "Welsh",
+    "Asia", "Europe", "Africa", "America", "Americas", "Antarctica", "Oceania",
+    "China", "Japan", "Korea", "England", "Britain", "France", "Germany", "Spain",
+    "Italy", "Russia", "India", "Australia", "Canada", "Mexico", "Brazil", "Singapore",
+    "Vietnam", "Thailand", "Indonesia", "Malaysia", "Philippines", "Switzerland",
+    "Netherlands", "Sweden", "Norway", "Denmark", "Finland", "Belgium", "Austria",
+    "Portugal", "Ireland", "Scotland", "Israel", "Egypt", "Greece", "Ukraine",
+    "Argentina", "Taiwan", "Macau",
+    "Beijing", "Shanghai", "Shenzhen", "Guangzhou", "Hangzhou", "Chengdu", "Nanjing",
+    "Wuhan", "Suzhou", "Tianjin", "Chongqing", "Xiamen", "Tokyo", "Osaka", "Seoul",
+    "London", "Paris", "Berlin", "Munich", "Sydney", "Melbourne", "Toronto", "Vancouver",
+    "California", "Seattle", "Boston", "Chicago", "Texas", "Florida", "Manhattan",
+    "Brooklyn", "Hollywood",
+    "Google", "Microsoft", "GitHub", "MacBook", "macOS", "iPhone", "iPad", "iOS",
+    "OpenAI", "ChatGPT", "Claude", "Anthropic", "NVIDIA", "Android", "Linux", "Windows",
+    "YouTube", "LinkedIn", "WhatsApp", "WeChat", "TikTok", "Alibaba", "Tencent",
+    "ByteDance", "Kubernetes", "PostgreSQL", "MySQL", "TypeScript", "JavaScript",
+    "PyTorch", "TensorFlow", "Xcode", "Safari", "Firefox",
+)
+ALWAYS_CAPITALIZED_ENGLISH: Dict[str, str] = {w.lower(): w for w in _ALWAYS_CAPITALIZED_WORDS}
+
+
+def _canonical_default_english_casing(word: str) -> str:
+    low = word.lower()
+    return ALWAYS_CAPITALIZED_ENGLISH.get(low, low)
+
 
 @dataclass(slots=True)
 class AutoRecItem:
@@ -86,6 +125,7 @@ class AutoRecItem:
     score: float
     badge: str
     is_english: bool = False
+    raw_logp: Optional[float] = None
 
     @property
     def pinyin(self) -> str:
@@ -484,10 +524,10 @@ class MLXPinyinPredictor:
         top_rel = np.argpartition(zh_lps, -top_k)[-top_k:]
         top_rel = top_rel[np.argsort(zh_lps[top_rel])[::-1]]
 
-        candidates: List[Tuple[str, float, str, bool]] = []  # (text, score, badge, is_english)
+        candidates: List[Tuple[str, float, str, bool, float]] = []  # (text, score, badge, is_english, raw_logp)
         seen: set[str] = set()
 
-        def add_zh_cand(text: str, score: float, badge: str) -> None:
+        def add_zh_cand(text: str, score: float, badge: str, raw_logp: float) -> None:
             if not text or not is_simplified_chinese(text):
                 return
             if text[0] in LOW_VALUE_SINGLE_PARTICLES or text[-1] in LOW_VALUE_SINGLE_PARTICLES:
@@ -497,10 +537,12 @@ class MLXPinyinPredictor:
             if text in seen:
                 return
             seen.add(text)
-            candidates.append((text, score, badge, False))
+            candidates.append((text, score, badge, False, raw_logp))
 
         # A. Chinese multi-token phrase rollout
-        rollout_budget = 6
+        # Keep rollout snappy for larger (>1B) models like Qwen3-1.7B while still surfacing rich AI continuations!
+        is_large_model = ("1.5b" in self.model_name.lower() or "1.7b" in self.model_name.lower() or "3b" in self.model_name.lower())
+        rollout_budget = 4 if is_large_model else 6
         for rank_idx, idx in enumerate(top_rel):
             tid = int(self._chinese_ids_np[idx])
             s0 = float(zh_lps[idx])
@@ -510,7 +552,7 @@ class MLXPinyinPredictor:
             if not t0_text or not is_simplified_chinese(t0_text):
                 continue
 
-            add_zh_cand(t0_text, s0, "AI推荐")
+            add_zh_cand(t0_text, s0, "AI推荐", s0)
 
             if rank_idx < rollout_budget and s0 > -4.8 and len(t0_text) <= 4:
                 step1_lp = self._forward_log_probs([tid], slot.kv_cache)
@@ -542,7 +584,7 @@ class MLXPinyinPredictor:
                         continue
                     cohesion_bonus = 0.35 if s1 > -1.2 else 0.10
                     avg1 = (s0 + s1) / 1.75 + cohesion_bonus
-                    add_zh_cand(phrase1, avg1, "AI续写")
+                    add_zh_cand(phrase1, avg1, "AI续写", s0 + s1)
                     if best_ext_tid is None:
                         best_ext_tid = tid1
                         best_ext_text = phrase1
@@ -564,7 +606,7 @@ class MLXPinyinPredictor:
                             and not (len(t2_text) == 1 and t2_text in LOW_VALUE_SINGLE_PARTICLES)
                         ):
                             avg2 = (best_ext_score + s2) / 2.35 + 0.15
-                            add_zh_cand(phrase2, avg2, "AI续写")
+                            add_zh_cand(phrase2, avg2, "AI续写", best_ext_score + s2)
                     self._trim_cache(slot.kv_cache, 2)
                 else:
                     self._trim_cache(slot.kv_cache, 1)
@@ -589,18 +631,18 @@ class MLXPinyinPredictor:
                 seen_en_lower.add(low)
                 if word not in seen:
                     seen.add(word)
-                    candidates.append((word, s_en, "AI·EN", True))
+                    candidates.append((word, s_en, "AI·EN", True, s_en))
 
         candidates.sort(key=lambda x: x[1], reverse=True)
 
         recs: List[AutoRecItem] = []
-        for text, score, badge, is_en in candidates[: max(max_items, 14)]:
+        for text, score, badge, is_en, raw_lp in candidates[: max(max_items, 14)]:
             if is_en:
-                recs.append(AutoRecItem(text=text, syllables=(), score=score, badge=badge, is_english=True))
+                recs.append(AutoRecItem(text=text, syllables=(), score=score, badge=badge, is_english=True, raw_logp=raw_lp))
             else:
                 syls = _phrase_syllables(text)
                 if syls:
-                    recs.append(AutoRecItem(text=text, syllables=syls, score=score, badge=badge, is_english=False))
+                    recs.append(AutoRecItem(text=text, syllables=syls, score=score, badge=badge, is_english=False, raw_logp=raw_lp))
 
         slot.cached_recs = recs
         return recs[:max_items]
@@ -642,8 +684,8 @@ class MLXPinyinPredictor:
         ranked = sorted(best_by_lower.values(), key=lambda x: x[0], reverse=True)
         recs: List[AutoRecItem] = []
         for s_en, word in ranked[: max(max_items, 8)]:
-            low = word.lower()
-            recs.append(AutoRecItem(text=low, syllables=(), score=s_en, badge="AI·EN", is_english=True))
+            cased = _canonical_default_english_casing(word)
+            recs.append(AutoRecItem(text=cased, syllables=(), score=s_en, badge="AI·EN", is_english=True))
 
         slot.cached_en_recs = recs
         return recs[:max_items]
@@ -721,11 +763,11 @@ class MLXPinyinPredictor:
         # ---- Step A: Chinese Pinyin-Constrained Decoding (skipped when purely Uppercase/English-mode) ----
         generated_zh: Dict[str, Tuple[float, str, int, str]] = {}
         if not english_mode and primary_syls:
-            if has_context:
-                recs = self._compute_auto_recommendations(slot, max_items=14)
+            if has_context and len(primary_syls) <= 4:
+                recs = self._compute_auto_recommendations(slot, max_items=12)
                 for rec in recs:
                     if not rec.is_english and _matches_prefix_spans(rec.syllables, primary_syls, primary_flags):
-                        est_lp = rec.score * (len(rec.text) ** 0.72)
+                        est_lp = rec.raw_logp if rec.raw_logp is not None else (rec.score * (len(rec.text) ** 0.72))
                         badge = "AI推荐" if len(rec.syllables) > len(primary_syls) else "AI预测"
                         generated_zh[rec.text] = (est_lp, rec.pinyin, len(primary_syls), badge)
 
@@ -739,9 +781,9 @@ class MLXPinyinPredictor:
             )
 
         # ---- Step B: English Word Inference & Task-Context Identifier Completion ----
-        # Runs only when `english_mode` or `prefer_english` is active (pure Chinese mode skips English inference!)
+        # Runs in English mode, forced/preferred English input, and 2+ letter inline English in Chinese mode.
         generated_en: Dict[str, Tuple[float, str]] = {}  # word -> (llm_logp, badge)
-        if (english_mode or prefer_english) and len(raw_input) >= 1 and raw_input[0].isalpha():
+        if (english_mode or prefer_english or len(raw_input) >= 2) and len(raw_input) >= 1 and raw_input[0].isalpha():
             self._predict_english_words(
                 slot=slot,
                 lp0=lp0,
@@ -754,7 +796,9 @@ class MLXPinyinPredictor:
         # ---- Step C: Unified Bilingual Candidate Pool & Exact Context Logprob Rescoring ----
         pool: Dict[str, Dict[str, Any]] = {}
 
-        for bc in base_candidates[:16]:
+        is_large_model = ("1.5b" in self.model_name.lower() or "1.7b" in self.model_name.lower() or "3b" in self.model_name.lower())
+        base_pool_limit = 10 if is_large_model else 16
+        for bc in base_candidates[:base_pool_limit]:
             text = bc.get("text", "")
             if not text:
                 continue
@@ -894,11 +938,16 @@ class MLXPinyinPredictor:
             is_longer_zh_ext = (not is_en) and (len(text) > total_syls)
             is_proactive_ext = info["badge"] in ("AI推荐", "AI续写")
             if is_longer_zh_ext:
-                # Longer proactive extensions get a gentle bonus only when very confident,
-                # and are placed after #1 so Space never accidentally dumps long AI text!
-                ext_bonus = 0.45 if norm_lp > -2.8 else (-0.35 if norm_lp > -3.6 else -1.0)
+                # Reward genuinely high-confidence proactive continuations (`norm_lp >= -1.2` can compete for #1;
+                # `-2.5 <= norm_lp < -1.2` earns front #2/#3 placement) while keeping low-confidence guesses modest.
+                if ctx_len >= 2 and norm_lp >= -1.2:
+                    ext_bonus = 1.65
+                elif ctx_len >= 2 and norm_lp >= -2.5:
+                    ext_bonus = 0.75
+                else:
+                    ext_bonus = -0.35 if norm_lp > -3.6 else -1.0
             elif is_proactive_ext and norm_lp > -3.6:
-                ext_bonus = 0.65
+                ext_bonus = 1.05 if (ctx_len >= 2 and norm_lp >= -1.2) else 0.65
             elif is_proactive_ext:
                 ext_bonus = -0.8
             else:
@@ -958,6 +1007,7 @@ class MLXPinyinPredictor:
                     "source": source,
                     "consumed_syllables": consumed,
                     "annotation": badge,
+                    "llm_logp": round(norm_lp, 4) if ctx_len >= 2 else None,
                     "_norm_lp": norm_lp,
                     "_is_longer_zh_ext": is_longer_zh_ext,
                     "_is_partial_en": is_en and (text.lower() != raw_input.lower()),
@@ -984,6 +1034,7 @@ class MLXPinyinPredictor:
                 total_syls=total_syls,
                 all_complete=all(primary_flags),
                 prefer_english=prefer_english,
+                has_context=(ctx_len >= 2),
             )
 
         final_candidates = [
@@ -1006,6 +1057,7 @@ class MLXPinyinPredictor:
         total_syls: int,
         all_complete: bool,
         prefer_english: bool,
+        has_context: bool = False,
     ) -> List[Dict[str, Any]]:
         """Post-ranking guardrails keeping Space-bar defaults crisp while surfacing proactive AI extensions."""
         items = list(scored_items)
@@ -1021,7 +1073,16 @@ class MLXPinyinPredictor:
 
         # 2. For complete single-syllable inputs (`de`, `yi`, `dui`), keep high-frequency dictionary
         #    anchors (`base_score >= 11.0`, e.g. 的/得/地) ahead of low-frequency homophones.
+        #    Ultra-high-confidence contextual AI candidates (`_norm_lp >= -1.2`) remain eligible for the front.
         if not prefer_english and total_syls == 1 and all_complete:
+            ultra_high_non_anchors = [
+                it for it in items
+                if has_context
+                and not it["_is_partial_en"]
+                and not str(it.get("source", "")).startswith("llm_english")
+                and float(it.get("_norm_lp", -99.0)) >= -1.2
+                and float(pool.get(it["text"], {}).get("base_score", 0.0)) < 11.0
+            ]
             anchors = [
                 it for it in items
                 if not it["_is_partial_en"] and not it["_is_longer_zh_ext"]
@@ -1031,7 +1092,15 @@ class MLXPinyinPredictor:
             if anchors:
                 anchors.sort(key=lambda it: float(pool.get(it["text"], {}).get("base_score", 0.0)), reverse=True)
                 anchor_texts = {it["text"] for it in anchors}
-                items = anchors + [it for it in items if it["text"] not in anchor_texts]
+                ultra_texts = {it["text"] for it in ultra_high_non_anchors}
+                ultra_anchors = [it for it in anchors if has_context and float(it.get("_norm_lp", -99.0)) >= -1.2]
+                rest_anchors = [it for it in anchors if it not in ultra_anchors]
+                front = sorted(ultra_anchors + ultra_high_non_anchors, key=lambda it: it["score"], reverse=True)
+                front_texts = {it["text"] for it in front}
+                items = front + rest_anchors + [
+                    it for it in items
+                    if it["text"] not in front_texts and it["text"] not in anchor_texts and it["text"] not in ultra_texts
+                ]
 
         # 2b. For complete multi-syllable inputs (`yin'wei` -> 因为, `wo'men` -> 我们), prevent obscure
         #     homophones (>150x rarer in corpus: base_score <= anchor - 2.2) with weak LLM probability
@@ -1080,15 +1149,28 @@ class MLXPinyinPredictor:
                         )
 
         # 3. Position #1 must remain exact-length; interleave up to 3 concise proactive AI continuations right after #1.
+        # 3. Proactive longer AI continuations:
+        #    - Ultra-high contextual probability (`_norm_lp >= -1.2`) that ALREADY outscored exact #1 earns Position #1!
+        #    - Otherwise keep exact #1 and place high-confidence continuations (`_norm_lp >= -2.5`) immediately at #2/#3.
         exact_items = [it for it in items if not it["_is_longer_zh_ext"]]
         longer_exts = [it for it in items if it["_is_longer_zh_ext"]]
         if exact_items and longer_exts:
             top_exts = longer_exts[:3]
-            reordered: List[Dict[str, Any]] = [exact_items[0]]
-            ei, xi = 1, 0
-            if top_exts[0]["score"] >= exact_items[0]["score"] - 2.0:
-                reordered.append(top_exts[0])
-                xi = 1
+            top_ext = top_exts[0]
+            allow_ext_first = (
+                has_context
+                and float(top_ext.get("_norm_lp", -99.0)) >= -1.2
+                and top_ext["score"] >= exact_items[0]["score"]
+            )
+            if allow_ext_first:
+                reordered: List[Dict[str, Any]] = [top_ext, exact_items[0]]
+                ei, xi = 1, 1
+            else:
+                reordered = [exact_items[0]]
+                ei, xi = 1, 0
+                if (has_context and float(top_ext.get("_norm_lp", -99.0)) >= -2.5) or top_ext["score"] >= exact_items[0]["score"] - 2.0:
+                    reordered.append(top_ext)
+                    xi = 1
             while ei < len(exact_items) or xi < len(top_exts):
                 if ei < len(exact_items):
                     reordered.append(exact_items[ei])

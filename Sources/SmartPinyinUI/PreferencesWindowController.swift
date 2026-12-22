@@ -15,6 +15,7 @@ final class PreferencesViewModel: ObservableObject {
 
     var onSettingsChanged: ((SmartPinyinSettings) -> Void)?
     var onRefreshLLMStatus: (() -> Void)?
+    var onSwitchLLMModel: ((String) -> Void)?
     var onTrimLLMMemory: (() -> Void)?
     var onCompactUserDB: (() -> LexiconStore.UserDBStats)?
     var onListUserWords: ((String) -> [LexiconStore.UserWordRecord])?
@@ -49,6 +50,9 @@ public final class PreferencesWindowController {
     }
     public var onRefreshLLMStatus: (() -> Void)? {
         didSet { viewModel.onRefreshLLMStatus = onRefreshLLMStatus }
+    }
+    public var onSwitchLLMModel: ((String) -> Void)? {
+        didSet { viewModel.onSwitchLLMModel = onSwitchLLMModel }
     }
     public var onTrimLLMMemory: (() -> Void)? {
         didSet { viewModel.onTrimLLMMemory = onTrimLLMMemory }
@@ -378,16 +382,32 @@ private struct PreferencesRootView: View {
                 }
                 Picker("候选栏排列", selection: Binding(
                     get: { vm.settings.layout },
-                    set: { v in vm.update { $0.layout = v } }
+                    set: { v in
+                        vm.update {
+                            $0.layout = v
+                            if v == .grid3x3 {
+                                $0.pageSize = 9
+                            }
+                        }
+                    }
                 )) {
                     ForEach(CandidateLayout.allCases, id: \.self) { l in
                         Text(l.displayName).tag(l)
                     }
                 }
-                Stepper("每页候选词数量：\(vm.settings.pageSize) 个", value: Binding(
-                    get: { vm.settings.pageSize },
-                    set: { v in vm.update { $0.pageSize = v } }
-                ), in: 5...9)
+                if vm.settings.layout == .grid3x3 {
+                    HStack {
+                        Text("每页候选词数量")
+                        Spacer()
+                        Text("9 个（3行 × 3列）")
+                            .foregroundColor(.secondary)
+                    }
+                } else {
+                    Stepper("每页候选词数量：\(vm.settings.pageSize) 个", value: Binding(
+                        get: { vm.settings.pageSize },
+                        set: { v in vm.update { $0.pageSize = v } }
+                    ), in: 5...9)
+                }
                 Toggle("显示可拖拽桌面悬浮状态栏（Ctrl+Shift+H 切换）", isOn: Binding(
                     get: { vm.settings.showFloatingStatusBar },
                     set: { v in vm.update { $0.showFloatingStatusBar = v } }
@@ -428,17 +448,37 @@ private struct PreferencesRootView: View {
                     ))
                 }
 
-                if !vm.snapshot.windowBackgroundTail.isEmpty {
-                    HStack(alignment: .top) {
-                        Text("当前背景预览")
-                            .foregroundColor(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("当前实际送入 LLM 的前文")
+                            .font(.subheadline.weight(.medium))
                         Spacer()
-                        Text(vm.snapshot.windowBackgroundTail)
-                            .font(.caption)
+                        let totalLen = vm.snapshot.llmContextLength
+                        let typedLen = vm.snapshot.taskContextLength
+                        let bgLen = max(0, totalLen - typedLen)
+                        Text("共 \(totalLen) 字（输入框 \(typedLen) 字 · 窗口背景 \(bgLen) 字）")
+                            .font(.caption.monospacedDigit())
                             .foregroundColor(.secondary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.trailing)
                     }
+                    ScrollView {
+                        Text(vm.snapshot.llmContextPreview.isEmpty
+                             ? "（当前为空 — 将光标点入文档或对话即可自动加载前文）"
+                             : vm.snapshot.llmContextPreview)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundColor(vm.snapshot.llmContextPreview.isEmpty ? .secondary : .primary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(8)
+                    }
+                    .frame(minHeight: 54, maxHeight: 110)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color(nsColor: .textBackgroundColor).opacity(0.65))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color(nsColor: .separatorColor).opacity(0.5), lineWidth: 0.75)
+                    )
                 }
 
                 Text("安全保护：自动跳过密码框、系统安全输入与密码管理器（1Password/钥匙串等）；自动脱敏过滤密码、API Key、Token、验证码、私钥、银行卡与身份证号；所有上下文仅保存在本地内存，绝不落盘、绝不联网。")
@@ -494,16 +534,42 @@ private struct PreferencesRootView: View {
                 HStack {
                     Text("本地模型状态")
                     Spacer()
-                    Circle()
-                        .fill(vm.snapshot.llmStatus.connected ? Color.green : Color.orange)
-                        .frame(width: 8, height: 8)
-                    Text(vm.snapshot.llmStatus.connected ? "\(vm.snapshot.llmStatus.modelName)（100% 离线）" : "未连接（纯词库模式）")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                    if vm.snapshot.llmStatus.isSwitchingModel {
+                        ProgressView()
+                            .controlSize(.small)
+                            .scaleEffect(0.7)
+                        Text("正在切换本地模型…")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        Circle()
+                            .fill(vm.snapshot.llmStatus.connected ? Color.green : Color.orange)
+                            .frame(width: 8, height: 8)
+                        Text(vm.snapshot.llmStatus.connected ? "\(vm.snapshot.llmStatus.modelName)（100% 离线）" : "未连接（纯词库模式）")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
                     Button("刷新") {
                         vm.onRefreshLLMStatus?()
                     }
                     .controlSize(.mini)
+                    .disabled(vm.snapshot.llmStatus.isSwitchingModel)
+                }
+                let installedModels = vm.snapshot.llmStatus.availableModels
+                if vm.snapshot.llmStatus.connected && installedModels.count > 1 {
+                    Picker("切换本地模型（即时热切换）", selection: Binding(
+                        get: { vm.snapshot.llmStatus.modelName },
+                        set: { newModel in
+                            if newModel != vm.snapshot.llmStatus.modelName {
+                                vm.onSwitchLLMModel?(newModel)
+                            }
+                        }
+                    )) {
+                        ForEach(installedModels, id: \.self) { m in
+                            Text(m).tag(m)
+                        }
+                    }
+                    .disabled(vm.snapshot.llmStatus.isSwitchingModel)
                 }
                 if let active = vm.snapshot.llmStatus.activeMemMB,
                    let cache = vm.snapshot.llmStatus.cacheMemMB {

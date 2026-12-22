@@ -8,7 +8,7 @@ import SmartPinyinCore
 public final class CandidatePanelViewModel: ObservableObject {
     @Published public var snapshot: InputStateSnapshot = .empty
     @Published public var theme: SogouThemeStyle = .sogouBlue
-    @Published public var layout: CandidateLayout = .horizontal
+    @Published public var layout: CandidateLayout = .grid3x3
     @Published public var showLatencyBadge: Bool = true
     @Published public var opacity: Double = 0.76
     @Published public var useFrostedGlass: Bool = false
@@ -50,6 +50,9 @@ public final class SogouCandidatePanelController {
     private var cachedWindowPID: pid_t = 0
     private var cachedWindowTime: TimeInterval = 0
     private var lastContentSignature: String = ""
+    /// Monotonic minimum card width within a single composition session (reset on `hide()`) so the 3x3
+    /// candidate card NEVER flashes narrower/wider by a few pixels when candidates update mid-word!
+    private var sessionMinWidth: CGFloat = 0
     private var lastSettingsForResize: SmartPinyinSettings = SmartPinyinSettings()
     private var lastExplicitHostWindow: NSRect? = nil
 
@@ -176,8 +179,9 @@ public final class SogouCandidatePanelController {
         lastSettingsForResize = settings
         lastExplicitHostWindow = hostWindowFrame
 
-        // Include page numbers, selection, feedback toast, and AI badge state so resizing NEVER uses a stale frame!
-        let visibleSig = "\(snapshot.isChineseMode)|\(snapshot.mode.rawValue)|\(snapshot.preeditDisplay)|\(snapshot.secondaryHint)|\(snapshot.currentPage)/\(snapshot.totalPages)|\(snapshot.selectedIndexInPage)|\(snapshot.llmStatus.isPredicting)|\(snapshot.llmStatus.connected)|\(settings.layout.rawValue)|\(settings.compactCandidateBar)|\(settings.effectiveAcceptKeyBadge)|\(viewModel.feedbackMessage ?? "")|" +
+        // Deliberately exclude `isPredicting` from `visibleSig` so the spinner <-> AI badge transition
+        // NEVER forces a full card re-measurement / frame reposition flash!
+        let visibleSig = "\(snapshot.isChineseMode)|\(snapshot.mode.rawValue)|\(snapshot.preeditDisplay)|\(snapshot.secondaryHint)|\(snapshot.currentPage)/\(snapshot.totalPages)|\(snapshot.llmContextLength)|\(snapshot.llmStatus.connected)|\(settings.layout.rawValue)|\(settings.compactCandidateBar)|\(settings.effectiveAcceptKeyBadge)|\(viewModel.feedbackMessage ?? "")|" +
             snapshot.visibleCandidates.map { "\($0.text):\($0.annotation ?? "")" }.joined(separator: ",")
         let size: NSSize
         let needsMeasure = (visibleSig != lastContentSignature || frostedChanged || !panel.isVisible)
@@ -206,8 +210,13 @@ public final class SogouCandidatePanelController {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.panel.isVisible, self.lastContentSignature == expectedSig else { return }
                 let updatedSize = self.measureCurrentCardSize(mode: self.viewModel.snapshot.mode)
-                if abs(updatedSize.width - self.panel.frame.size.width) > 1.0 ||
-                    abs(updatedSize.height - self.panel.frame.size.height) > 1.0 {
+                // Only re-frame if the card actually needs to grow or changed materially (> 6pt),
+                // preventing distracting 1-frame micro-jumps/flashes during rapid typing!
+                let needsGrow = updatedSize.width > self.panel.frame.size.width + 1.5
+                    || updatedSize.height > self.panel.frame.size.height + 1.5
+                let largeShrink = (self.panel.frame.size.width - updatedSize.width) > 24.0
+                    || abs(updatedSize.height - self.panel.frame.size.height) > 6.0
+                if needsGrow || largeShrink {
                     self.positionPanel(
                         size: updatedSize,
                         near: self.lastAnchorRect,
@@ -230,8 +239,16 @@ public final class SogouCandidatePanelController {
         let fitting = hostingView.fittingSize
         let minW: CGFloat = (mode == .nextPredict) ? 180 : 220
         let minH: CGFloat = (mode == .nextPredict) ? 44 : 54
+        var measuredW = max(minW, ceil(fitting.width) + 2)
+        if mode == .composing && viewModel.layout == .grid3x3 {
+            if measuredW > sessionMinWidth {
+                sessionMinWidth = measuredW
+            } else {
+                measuredW = sessionMinWidth
+            }
+        }
         return NSSize(
-            width: max(minW, ceil(fitting.width) + 2),
+            width: measuredW,
             height: max(minH, ceil(fitting.height) + 2)
         )
     }
@@ -272,6 +289,7 @@ public final class SogouCandidatePanelController {
         feedbackWorkItem = nil
         viewModel.feedbackMessage = nil
         isPointerHovering = false
+        sessionMinWidth = 0
         if panel.isVisible {
             panel.orderOut(nil)
             panel.alphaValue = 1.0
@@ -347,7 +365,16 @@ public final class SogouCandidatePanelController {
             ?? NSScreen.main
             ?? NSScreen.screens.first
         let visibleFrame = targetScreen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let activeWin = explicitHostWindow ?? frontmostUserWindowFrame()
+        // Skip synchronous WindowServer `CGWindowListCopyWindowInfo` IPC on `.smartFollowCaret` when we
+        // already have a valid caret rect (uses `visibleFrame` with zero IPC stall on Keystroke #1!).
+        let activeWin: NSRect?
+        if let explicitHostWindow {
+            activeWin = explicitHostWindow
+        } else if mode == .avoidActiveWindow || caretRect == .zero {
+            activeWin = frontmostUserWindowFrame()
+        } else {
+            activeWin = cachedWindowFrame
+        }
 
         let origin: NSPoint
         switch mode {
@@ -554,7 +581,8 @@ public struct SogouCandidateCardView: View {
     }
 
     private var cornerRadius: CGFloat {
-        snap.mode == .nextPredict ? 16 : 10
+        if snap.mode == .nextPredict { return 16 }
+        return viewModel.layout == .grid3x3 ? 14 : 10
     }
 
     public var body: some View {
@@ -568,9 +596,9 @@ public struct SogouCandidateCardView: View {
         .background(cardBackdrop)
         .shadow(
             color: palette.shadowColor.opacity(max(0.35, backdropOpacity)),
-            radius: snap.mode == .nextPredict ? 7 : 9,
+            radius: snap.mode == .nextPredict ? 7 : (viewModel.layout == .grid3x3 ? 14 : 9),
             x: 0,
-            y: 3
+            y: viewModel.layout == .grid3x3 ? 5 : 3
         )
         .padding(SogouCandidatePanelController.shadowInset)
         .fixedSize()
@@ -664,6 +692,22 @@ public struct SogouCandidateCardView: View {
 
             feedbackBadge
 
+            Text("前文 \(snap.llmContextLength)字")
+                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                .foregroundColor(snap.llmContextLength > 0 ? palette.contextBadgeText : palette.mutedText)
+                .lineLimit(1)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(
+                    Capsule().fill(
+                        snap.llmContextLength > 0
+                            ? palette.contextBadgeBackground.opacity(0.88)
+                            : palette.divider.opacity(0.55)
+                    )
+                )
+                .fixedSize(horizontal: true, vertical: true)
+                .help("本次用于 LLM 推测的前文长度：\(snap.llmContextLength) 字")
+
             Text(viewModel.acceptKeyBadge)
                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                 .foregroundColor(palette.aiBadgeText)
@@ -688,19 +732,20 @@ public struct SogouCandidateCardView: View {
     /// Classic two-row Sogou composing card (slimmer when `compactMode` is enabled).
     @ViewBuilder
     private var composingCard: some View {
+        let isGrid = (viewModel.layout == .grid3x3)
         VStack(alignment: .leading, spacing: 0) {
             headerBar
-                .padding(.horizontal, viewModel.compactMode ? 10 : 12)
-                .padding(.top, viewModel.compactMode ? 6 : 8)
-                .padding(.bottom, viewModel.compactMode ? 4 : 6)
+                .padding(.horizontal, isGrid ? 12 : (viewModel.compactMode ? 10 : 12))
+                .padding(.top, isGrid ? 9 : (viewModel.compactMode ? 6 : 8))
+                .padding(.bottom, isGrid ? 7 : (viewModel.compactMode ? 4 : 6))
 
             Rectangle()
-                .fill(palette.divider.opacity(0.8))
+                .fill(palette.divider.opacity(isGrid ? 0.65 : 0.8))
                 .frame(height: 1)
 
             candidatesArea
-                .padding(.horizontal, viewModel.compactMode ? 6 : 8)
-                .padding(.vertical, viewModel.compactMode ? 4 : 6)
+                .padding(.horizontal, isGrid ? 8 : (viewModel.compactMode ? 6 : 8))
+                .padding(.vertical, isGrid ? 8 : (viewModel.compactMode ? 4 : 6))
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -744,21 +789,31 @@ public struct SogouCandidateCardView: View {
                     .padding(.vertical, 1.5)
                     .background(Capsule().fill(palette.schemeBadgeBackground.opacity(snap.isChineseMode ? 0.85 : 0.95)))
 
-                if !viewModel.compactMode && snap.taskContextLength > 0 {
-                    HStack(spacing: 2.5) {
-                        Circle()
-                            .fill(palette.contextBadgeText)
-                            .frame(width: 4.5, height: 4.5)
-                        Text("记忆 \(snap.taskContextLength)字")
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundColor(palette.contextBadgeText)
-                    }
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(Capsule().fill(palette.contextBadgeBackground.opacity(0.85)))
+                HStack(spacing: 2.5) {
+                    Circle()
+                        .fill(snap.llmContextLength > 0 ? palette.contextBadgeText : palette.mutedText.opacity(0.6))
+                        .frame(width: 4.5, height: 4.5)
+                    Text("前文 \(snap.llmContextLength)字")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(snap.llmContextLength > 0 ? palette.contextBadgeText : palette.mutedText)
                 }
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
+                .background(
+                    Capsule().fill(
+                        snap.llmContextLength > 0
+                            ? palette.contextBadgeBackground.opacity(0.88)
+                            : palette.divider.opacity(0.55)
+                    )
+                )
+                .help("本次用于 LLM 推测的前文长度：\(snap.llmContextLength) 字（当前输入框 \(snap.taskContextLength) 字）")
 
                 llmStatusBadge
+
+                if viewModel.layout == .grid3x3 && snap.totalPages > 1 {
+                    pageControls
+                        .padding(.leading, 2)
+                }
             }
             .fixedSize(horizontal: true, vertical: true)
         }
@@ -777,6 +832,7 @@ public struct SogouCandidateCardView: View {
             }
             .padding(.horizontal, 5)
             .padding(.vertical, 1.5)
+            .frame(minWidth: 38)
             .background(Capsule().fill(palette.aiBadgeBackground.opacity(0.85)))
         } else if snap.llmStatus.connected {
             HStack(spacing: 2.5) {
@@ -793,6 +849,7 @@ public struct SogouCandidateCardView: View {
             .foregroundColor(palette.aiBadgeText)
             .padding(.horizontal, 5)
             .padding(.vertical, 1.5)
+            .frame(minWidth: 38)
             .background(Capsule().fill(palette.aiBadgeBackground.opacity(0.85)))
         }
     }
@@ -802,7 +859,31 @@ public struct SogouCandidateCardView: View {
         let items = snap.visibleCandidates
         let selInPage = snap.selectedIndexInPage
 
-        if viewModel.layout == .horizontal {
+        if viewModel.layout == .grid3x3 {
+            let cols = 3
+            let rowCount = max(1, (items.count + cols - 1) / cols)
+            Grid(alignment: .leading, horizontalSpacing: 5, verticalSpacing: 5) {
+                ForEach(0..<rowCount, id: \.self) { row in
+                    GridRow {
+                        ForEach(0..<cols, id: \.self) { col in
+                            let idx = row * cols + col
+                            if idx < items.count {
+                                gridCandidateTile(
+                                    cand: items[idx],
+                                    indexInPage: idx,
+                                    isSelected: idx == selInPage
+                                )
+                            } else {
+                                Color.clear
+                                    .frame(minWidth: 104, maxWidth: .infinity, minHeight: 1, maxHeight: 1)
+                            }
+                        }
+                    }
+                }
+            }
+            .fixedSize(horizontal: true, vertical: true)
+            .frame(minWidth: 328, alignment: .leading)
+        } else if viewModel.layout == .horizontal {
             HStack(spacing: viewModel.compactMode ? 3 : 4) {
                 ForEach(Array(items.enumerated()), id: \.offset) { idx, cand in
                     candidateChip(cand: cand, indexInPage: idx, isSelected: idx == selInPage)
@@ -829,6 +910,112 @@ public struct SogouCandidateCardView: View {
             }
             .frame(minWidth: 215)
         }
+    }
+
+    /// Modern tactile card tile for the 3x3 candidate grid (keycap number badge + crisp word + compact AI pill).
+    @ViewBuilder
+    private func gridCandidateTile(
+        cand: Candidate,
+        indexInPage: Int,
+        isSelected: Bool
+    ) -> some View {
+        let isHovered = hoveredIndex == indexInPage
+        let showBadge: Bool = {
+            guard let badge = cand.annotation, !badge.isEmpty else { return false }
+            return !viewModel.compactMode
+                || indexInPage == 0
+                || cand.source == .llmGenerated
+                || cand.source == .llmNextPredict
+                || badge == "AI推荐"
+                || badge == "AI预测"
+                || badge == "AI续写"
+                || badge == "AI·EN"
+                || badge == "AI"
+                || badge == "任务词"
+        }()
+
+        HStack(alignment: .center, spacing: 6) {
+            Text("\(indexInPage + 1)")
+                .font(.system(size: 10.5, weight: isSelected ? .bold : .semibold, design: .rounded))
+                .foregroundColor(isSelected ? .white : palette.candidateIndex)
+                .frame(width: 17, height: 17)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(
+                            isSelected
+                                ? palette.accent
+                                : (palette.isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.055))
+                        )
+                )
+                .fixedSize()
+
+            if cand.text.count <= 14 {
+                Text(cand.text)
+                    .font(.system(size: viewModel.compactMode ? 14 : 14.5, weight: isSelected ? .semibold : .regular))
+                    .foregroundColor(isSelected ? palette.selectedText : palette.candidateText)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: true)
+                    .layoutPriority(2)
+            } else {
+                Text(cand.text)
+                    .font(.system(size: viewModel.compactMode ? 14 : 14.5, weight: isSelected ? .semibold : .regular))
+                    .foregroundColor(isSelected ? palette.selectedText : palette.candidateText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 220, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(2)
+            }
+
+            Spacer(minLength: 4)
+
+            if showBadge, let badge = cand.annotation {
+                Text(badge)
+                    .font(.system(size: 8.0, weight: .bold))
+                    .foregroundColor(cand.isLLMEnhanced ? palette.aiBadgeText : palette.mutedText)
+                    .lineLimit(1)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill((cand.isLLMEnhanced ? palette.aiBadgeBackground : palette.divider).opacity(0.9))
+                    )
+                    .fixedSize(horizontal: true, vertical: true)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, viewModel.compactMode ? 5.5 : 6.5)
+        .frame(minWidth: 104, maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                .fill(
+                    isSelected
+                        ? palette.selectedBackground.opacity(0.96)
+                        : (isHovered
+                            ? (palette.isDark ? Color.white.opacity(0.11) : palette.divider.opacity(0.68))
+                            : (palette.isDark ? Color.white.opacity(0.048) : Color.black.opacity(0.028)))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                .strokeBorder(
+                    isSelected
+                        ? palette.accent.opacity(0.45)
+                        : (isHovered ? palette.cardBorder.opacity(0.75) : palette.divider.opacity(palette.isDark ? 0.45 : 0.55)),
+                    lineWidth: isSelected ? 1.0 : 0.65
+                )
+        )
+        .contentShape(Rectangle())
+        .overlay(
+            CandidateMouseOverlay(
+                tooltip: "左键上屏 · 右键从个人词库删除此词",
+                onLeftClick: { viewModel.onSelectPageOffset?(indexInPage) },
+                onRightClick: { viewModel.onDeletePageOffset?(indexInPage) },
+                onHoverChanged: { hovering in
+                    hoveredIndex = hovering ? indexInPage : (hoveredIndex == indexInPage ? nil : hoveredIndex)
+                }
+            )
+        )
     }
 
     @ViewBuilder

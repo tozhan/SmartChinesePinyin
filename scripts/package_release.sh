@@ -3,13 +3,18 @@ set -euo pipefail
 
 # Unified macOS offline release packager for both Apple Silicon (arm64 / MLX)
 # and Intel Mac (x86_64 / llama.cpp + GGUF).
-# Usage: ./scripts/package_release.sh [--arch arm64|x86_64]
+# Usage: ./scripts/package_release.sh [--arch arm64|x86_64] [--model auto|qwen3-1.7b|qwen2.5-0.5b|both]
 
 ARCH="arm64"
+MODEL_CHOICE="auto"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --arch)
       ARCH="${2:-}"
+      shift 2
+      ;;
+    --model)
+      MODEL_CHOICE="${2:-auto}"
       shift 2
       ;;
     arm64|x86_64)
@@ -17,11 +22,11 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      echo "Usage: $0 [--arch arm64|x86_64]"
+      echo "Usage: $0 [--arch arm64|x86_64] [--model auto|qwen3-1.7b|qwen2.5-0.5b|both]"
       exit 0
       ;;
     *)
-      echo "ERROR: Unknown argument: $1 (expected --arch arm64|x86_64)" >&2
+      echo "ERROR: Unknown argument: $1 (expected --arch arm64|x86_64 --model auto|qwen3-1.7b|qwen2.5-0.5b|both)" >&2
       exit 1
       ;;
   esac
@@ -49,7 +54,39 @@ if [[ "$ARCH" == "arm64" ]]; then
   APP_BUNDLE="$RELEASE_DIR/$APP_NAME"
   COMP_PKG_NAME="${PRODUCT_NAME}-component.pkg"
   PKG_ID="com.smartpinyin.inputmethod.SmartPinyin.pkg"
-  MODEL_REL="models/Qwen2.5-0.5B-4bit"
+  BUNDLE_MODELS=()
+  case "$MODEL_CHOICE" in
+    auto)
+      if [[ -f "$ROOT/models/Qwen3-1.7B-Base-4bit/config.json" ]]; then
+        MODEL_REL="models/Qwen3-1.7B-Base-4bit"
+        PRIMARY_MODEL_LABEL="Qwen3-1.7B-Base-4bit"
+        BUNDLE_MODELS=("Qwen3-1.7B-Base-4bit")
+      else
+        MODEL_REL="models/Qwen2.5-0.5B-4bit"
+        PRIMARY_MODEL_LABEL="Qwen2.5-0.5B-4bit"
+        BUNDLE_MODELS=("Qwen2.5-0.5B-4bit")
+      fi
+      ;;
+    qwen3-1.7b|Qwen3-1.7B-Base-4bit)
+      MODEL_REL="models/Qwen3-1.7B-Base-4bit"
+      PRIMARY_MODEL_LABEL="Qwen3-1.7B-Base-4bit"
+      BUNDLE_MODELS=("Qwen3-1.7B-Base-4bit")
+      ;;
+    qwen2.5-0.5b|Qwen2.5-0.5B-4bit)
+      MODEL_REL="models/Qwen2.5-0.5B-4bit"
+      PRIMARY_MODEL_LABEL="Qwen2.5-0.5B-4bit"
+      BUNDLE_MODELS=("Qwen2.5-0.5B-4bit")
+      ;;
+    both)
+      MODEL_REL="models/Qwen3-1.7B-Base-4bit"
+      PRIMARY_MODEL_LABEL="Qwen3-1.7B-Base-4bit + Qwen2.5-0.5B-4bit（支持热切换）"
+      BUNDLE_MODELS=("Qwen3-1.7B-Base-4bit" "Qwen2.5-0.5B-4bit")
+      ;;
+    *)
+      echo "ERROR: Unsupported --model '$MODEL_CHOICE' (expected auto|qwen3-1.7b|qwen2.5-0.5b|both)" >&2
+      exit 1
+      ;;
+  esac
   DIST_TITLE="SmartChinesePinyin ${VERSION}"
   DMG_PKG_LABEL="安装 ${PRODUCT_NAME}.pkg"
   DMG_VOLNAME="${PRODUCT_NAME} ${VERSION}"
@@ -87,7 +124,9 @@ cd "$ROOT"
 
 if [[ "$ARCH" == "arm64" ]]; then
   echo "==> [1/8] Building Release Swift binary (SmartPinyinIM, arm64) ..."
-  [[ -f "$ROOT/models/Qwen2.5-0.5B-4bit/config.json" ]] || { echo "ERROR: models/Qwen2.5-0.5B-4bit missing!" >&2; exit 1; }
+  for MNAME in "${BUNDLE_MODELS[@]}"; do
+    [[ -f "$ROOT/models/${MNAME}/config.json" ]] || { echo "ERROR: models/${MNAME} missing!" >&2; exit 1; }
+  done
   [[ -x "$ROOT/llm_engine/.venv/bin/python" ]] || { echo "ERROR: llm_engine/.venv missing!" >&2; exit 1; }
 
   BASE_PYTHON_PREFIX="$("$ROOT/llm_engine/.venv/bin/python" -c 'import sys; print(sys.base_prefix)')"
@@ -170,17 +209,15 @@ PY_DEST="$APP_BUNDLE/Contents/Resources/python"
 SIGN_DIRS=("$PY_DEST")
 
 if [[ "$ARCH" == "arm64" ]]; then
-  ACTIVE_CACHE="$ROOT/data/token_pinyin_cache_462dcdc87406.json"
-  if [[ -f "$ACTIVE_CACHE" ]]; then
-    cp "$ACTIVE_CACHE" "$APP_BUNDLE/Contents/Resources/data/"
-  else
-    echo "WARNING: Expected active cache $ACTIVE_CACHE not found; copying available cache JSON."
-    cp "$ROOT/data/"token_pinyin_cache_*.json "$APP_BUNDLE/Contents/Resources/data/" 2>/dev/null || true
-  fi
+  # Copy prebuilt token-pinyin caches for all bundled models so cold startup is instant (<150ms)
+  cp "$ROOT/data/"token_pinyin_cache_*.json "$APP_BUNDLE/Contents/Resources/data/" 2>/dev/null || true
 
-  rsync -a --exclude='.DS_Store' --exclude='.cache' --exclude='*.lock' \
-    "$ROOT/models/Qwen2.5-0.5B-4bit/" \
-    "$APP_BUNDLE/Contents/Resources/models/Qwen2.5-0.5B-4bit/"
+  for MNAME in "${BUNDLE_MODELS[@]}"; do
+    mkdir -p "$APP_BUNDLE/Contents/Resources/models/${MNAME}"
+    rsync -a --exclude='.DS_Store' --exclude='.cache' --exclude='*.lock' \
+      "$ROOT/models/${MNAME}/" \
+      "$APP_BUNDLE/Contents/Resources/models/${MNAME}/"
+  done
 else
   cp "$ROOT/llm_engine/llama_backend.py" "$APP_BUNDLE/Contents/Resources/llm_engine/"
   LLAMA_DEST="$APP_BUNDLE/Contents/Resources/llama"
@@ -337,7 +374,7 @@ r_py = pred.predict_pinyin(
     ],
     max_results=5,
 )
-assert r_py["ok"] and r_py["candidates"][0]["text"] == "会", f"Bad predict_pinyin: {r_py}"
+assert r_py["ok"] and r_py["candidates"][0]["text"] in ("会", "会议"), f"Bad predict_pinyin: {r_py}"
 print(f"    [{expected_arch} smoke] predict_pinyin OK:", [c["text"] for c in r_py["candidates"][:4]], f"({r_py['latency_ms']}ms)")
 PY
 )
@@ -529,9 +566,9 @@ pkgbuild \
 if [[ "$ARCH" == "arm64" ]]; then
   WELCOME_TITLE="欢迎安装 SmartChinesePinyin ${VERSION}"
   WELCOME_BADGES='<span class="badge">100% 本地离线 AI</span> <span class="badge">Apple Silicon 原生</span> <span class="badge">全拼 + 小鹤双拼</span>'
-  WELCOME_ENGINE='<b>本地离线 MLX AI 预测引擎</b>（内置 Qwen2.5-0.5B-4bit 模型与独立 Python/MLX 运行时，零网络请求、无需安装任何依赖）'
+  WELCOME_ENGINE="<b>本地离线 MLX AI 预测引擎</b>（内置 ${PRIMARY_MODEL_LABEL} 模型与独立 Python/MLX 运行时，零网络请求、无需安装任何依赖）"
   WELCOME_SYSREQ='Apple Silicon MacBook（M1 / M2 / M3 / M4 系列），macOS 14.0 及以上。'
-  LICENSE_MODEL='Qwen2.5-0.5B-4bit'
+  LICENSE_MODEL="${PRIMARY_MODEL_LABEL}"
   LICENSE_HW='本机 Apple Silicon 芯片上'
   CONCLUSION_TITLE="SmartChinesePinyin ${VERSION} 安装完成！"
 else
@@ -560,9 +597,9 @@ li { margin: 5px 0; }
   <p>本安装程序将把完整离线版 <b>SmartChinesePinyin</b> 系统输入法安装到 <code>/Library/Input Methods/SmartPinyin.app</code>，内置：</p>
   <ul>
     <li>${WELCOME_ENGINE}</li>
-    <li><b>全拼 + 官方小鹤双拼</b>、中英文智能混输与中英自动空格</li>
-    <li><b>上下文感知与聊天区上下文理解</b>、上屏后零拼音智能续写</li>
-    <li><b>原生 macOS 悬浮候选栏</b>（多主题、毛玻璃透明度、光标离开自动隐藏、小鹤双拼键位图）</li>
+    <li><b>103 万中文 + 10 万英文离线词库</b>，支持全拼、官方小鹤双拼、中英混输与英文模式独立预测</li>
+    <li><b>高概率 AI 候选前置 + 实时「前文 N 字」透视</b>，支持上屏后零拼音 AI 续写</li>
+    <li><b>3×3 现代九宫格候选窗</b>，双击 <code>⌘ ⌘</code> 切换中英文，菜单栏实时显示 <code>中 / En</code></li>
   </ul>
   <p><b>系统要求：</b>${WELCOME_SYSREQ}</p>
 </body>
@@ -732,10 +769,13 @@ SmartChinesePinyin v${VERSION} (${ENGINE_LABEL} · 100% 本地离线版)
 
 【二、核心特性】
 - 100% 本地离线：内置 ${LICENSE_MODEL} 离线模型与独立运行时，零网络请求。
-- 双模式输入：支持全拼与官方小鹤双拼（菜单栏可随时切换并查看键位图）。
-- 中英智能混输：大写字母自动进英文模式、中英间与英文间自动插空格。
+- 113 万本地词库：约 103 万中文词组/成语 + 10 万英文常用词与技术词，极速响应。
+- 中英双模式：双击 Command（⌘ ⌘）或点击菜单栏「中 / En」图标切换；不同主题色直观区分。
+- 3×3 九宫格候选窗：支持 ↑↓←→ 二维选词、空格/Tab 快捷上屏、焦点切换自动提交不丢字。
 - 上屏后 AI 续写：默认左⌘（可在偏好设置自定义）一键采纳，绝不误触空格。
-- 密码自动隔离：系统安全输入与密码管理器中自动停用记忆与推荐。
+- 隐私零上传：密码框与密码管理器中自动停用记忆与推荐，窗口上下文自动脱敏。
+
+更完整的使用教程请打开同目录的「使用教程与功能手册.md」。
 
 【三、卸载方法】
 双击本镜像中的「卸载 SmartChinesePinyin.command」即可一键干净卸载。
@@ -772,3 +812,6 @@ echo "========================================================================"
 ls -lh "$FINAL_PKG" "$FINAL_DMG" "$CHECKSUM_FILE"
 echo ""
 cat "$CHECKSUM_FILE"
+if [[ -f "$ROOT/docs/USER_GUIDE.md" ]]; then
+  cp "$ROOT/docs/USER_GUIDE.md" "$DMG_STAGE/使用教程与功能手册.md"
+fi

@@ -41,3 +41,6 @@ data/token_pinyin_cache_*.json
 .LSOverride
 *.swp
 *~
+
+# Herdr temporary scripts and artifacts
+/.herdr-tmp/

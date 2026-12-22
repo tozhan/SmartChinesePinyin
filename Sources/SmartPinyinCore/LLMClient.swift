@@ -12,6 +12,7 @@ public final class LLMClient: @unchecked Sendable {
     public struct PingResponse: Codable, Sendable {
         public let ok: Bool
         public let modelName: String
+        public let availableModels: [String]?
         public let offline: Bool
         public let vocabIndexed: Int
         public let kvCacheSlots: Int
@@ -22,6 +23,7 @@ public final class LLMClient: @unchecked Sendable {
         enum CodingKeys: String, CodingKey {
             case ok
             case modelName = "model_name"
+            case availableModels = "available_models"
             case offline
             case vocabIndexed = "vocab_indexed"
             case kvCacheSlots = "kv_cache_slots"
@@ -52,10 +54,30 @@ public final class LLMClient: @unchecked Sendable {
         public let source: String
         public let consumedSyllables: Int?
         public let annotation: String?
+        public let llmLogp: Double?
+
+        public init(
+            text: String,
+            pinyin: String,
+            score: Double,
+            source: String,
+            consumedSyllables: Int? = nil,
+            annotation: String? = nil,
+            llmLogp: Double? = nil
+        ) {
+            self.text = text
+            self.pinyin = pinyin
+            self.score = score
+            self.source = source
+            self.consumedSyllables = consumedSyllables
+            self.annotation = annotation
+            self.llmLogp = llmLogp
+        }
 
         enum CodingKeys: String, CodingKey {
             case text, pinyin, score, source, annotation
             case consumedSyllables = "consumed_syllables"
+            case llmLogp = "llm_logp"
         }
     }
 
@@ -135,6 +157,12 @@ public final class LLMClient: @unchecked Sendable {
         return try? JSONDecoder().decode(PingResponse.self, from: data)
     }
 
+    /// Hot-swap the loaded offline MLX model on the local daemon (persisted across restarts).
+    public func switchModel(modelName: String, timeoutSec: Double = 15.0) async -> PingResponse? {
+        let payload: [String: Any] = ["action": "switch_model", "model_name": modelName]
+        guard let data = await sendRequest(payload, timeoutSec: timeoutSec) else { return nil }
+        return try? JSONDecoder().decode(PingResponse.self, from: data)
+    }
     public func trimMemory(evictAll: Bool = true, timeoutSec: Double = 1.0) async -> TrimMemoryResponse? {
         let payload: [String: Any] = ["action": "trim_memory", "evict_all": evictAll]
         guard let data = await sendRequest(payload, timeoutSec: timeoutSec) else { return nil }

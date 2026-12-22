@@ -28,11 +28,15 @@ echo "==> Registering & enabling input source with macOS Text Input Services ...
 sp_register_and_enable_imkit "$DEST_IM"
 
 echo "==> Installing LaunchAgent for auto-starting the 100% offline MLX LLM daemon (local workspace dev mode) ..."
+DEFAULT_MODEL="$ROOT/models/Qwen2.5-0.5B-4bit"
+if [[ -f "$ROOT/models/Qwen3-1.7B-Base-4bit/config.json" ]]; then
+  DEFAULT_MODEL="$ROOT/models/Qwen3-1.7B-Base-4bit"
+fi
 sp_write_llmd_launchagent \
   "$HOME/Library/LaunchAgents/com.smartpinyin.llmd.plist" \
   "$ROOT/llm_engine/.venv/bin/python" \
   "$ROOT/llm_engine/server.py" \
-  "$ROOT/models/Qwen2.5-0.5B-4bit" \
+  "$DEFAULT_MODEL" \
   "$ROOT/data"
 
 echo ""

@@ -31,19 +31,23 @@ xattr -cr "$DEST_APP" 2>/dev/null || true
 
 SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/{print $2; exit}')"
 if [[ -n "$SIGN_ID" ]]; then
-  codesign --force --options runtime --timestamp=none --sign "$SIGN_ID" "$DEST_APP"
+  codesign --force --deep --sign "$SIGN_ID" "$DEST_APP"
 else
-  codesign --force --sign - "$DEST_APP"
+  codesign --force --deep --sign - "$DEST_APP"
 fi
 codesign --verify --deep --strict "$DEST_APP"
 cp "$DEST_APP/Contents/Resources/lexicon.sqlite" "$HOME/Library/Application Support/SmartPinyin/lexicon.sqlite"
 
 echo "==> [4/5] 配置并重启本地离线 LLM LaunchAgent ..."
+BUNDLED_MODEL="$DEST_APP/Contents/Resources/models/Qwen2.5-0.5B-4bit"
+if [[ -f "$DEST_APP/Contents/Resources/models/Qwen3-1.7B-Base-4bit/config.json" ]]; then
+  BUNDLED_MODEL="$DEST_APP/Contents/Resources/models/Qwen3-1.7B-Base-4bit"
+fi
 sp_write_llmd_launchagent \
   "$HOME/Library/LaunchAgents/com.smartpinyin.llmd.plist" \
   "$DEST_APP/Contents/Resources/python/bin/python3" \
   "$DEST_APP/Contents/Resources/llm_engine/server.py" \
-  "$DEST_APP/Contents/Resources/models/Qwen2.5-0.5B-4bit" \
+  "$BUNDLED_MODEL" \
   "$DEST_APP/Contents/Resources/data" \
   "$DEST_APP/Contents/Resources/python"
 

@@ -3,6 +3,12 @@ import Foundation
 // MARK: - Layer 2: Local Offline MLX LLM Prediction & Candidate Merging
 
 extension InputEngine {
+    /// Context-conditioned normalized LLM log-probability (`norm_lp`) tiers:
+    /// - Ultra-high (`>= -1.2`, ~30%+): eligible to claim Position #1 (including concise proactive continuations).
+    /// - High (`>= -2.5`, ~8%+): promoted directly into front slots (#2/#3) instead of the #4/#8 auxiliary quota.
+    static let ultraHighConfidenceLLMLogp: Double = -1.2
+    static let highConfidenceLLMLogp: Double = -2.5
+
     func shouldTriggerNextPrediction(after committed: String) -> Bool {
         guard !committed.isEmpty else { return false }
         let trimmed = committed.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -56,16 +62,17 @@ extension InputEngine {
         let segs = currentSegmentations
         let base = baseCandidates
         let rawLen = raw.count
-        let enMode = !isChineseMode
-        let prefEn = !isChineseMode
+        let requestedChineseMode = isChineseMode
+        let enMode = !isChineseMode || isEnglishForced
+        let prefEn = !isChineseMode || isEnglishForced || preferEnglishInCurrentInput
 
         llmStatus.isPredicting = true
         if emitStatus { emitState() }
 
         pendingLLMTask = Task { [weak self] in
-            // 65ms burst debounce coalesces rapid touch-typing (8-12 keys/sec) so MLX runs once per pause
-            // while Layer 1 updates the candidate bar instantaneously (< 1ms) on every single keystroke!
-            try? await Task.sleep(nanoseconds: 65_000_000)
+            // 35ms burst debounce coalesces rapid touch-typing while keeping total LLM arrival well inside
+            // the <160ms human visual-reaction window so candidates settle BEFORE the user selects!
+            try? await Task.sleep(nanoseconds: 35_000_000)
             guard !Task.isCancelled, let self else { return }
 
             let segSyllables = segs.prefix(3).map { $0.spans.map(\.syllable) }
@@ -89,7 +96,7 @@ extension InputEngine {
 
             await MainActor.run {
                 guard self.predictionGeneration == gen,
-                      self.isChineseMode == !enMode,
+                      self.isChineseMode == requestedChineseMode,
                       self.panelMode == .composing else { return }
                 self.llmStatus.isPredicting = false
 
@@ -105,7 +112,33 @@ extension InputEngine {
                     self.llmStatus.kvCacheHits += 1
                 }
 
-                self.mergeLLMCandidates(resp.candidates, rawInputLength: rawLen, primarySpans: segs.first?.spans ?? [])
+                let elapsedSinceKey = self.lastComposingKeystrokeUptime > 0
+                    ? max(0.0, self.nowProvider() - self.lastComposingKeystrokeUptime)
+                    : 0.0
+                // Layered candidate stability guard (calibrated for Qwen3-1.7B + zero Space-bar bait-and-switch):
+                // - User moved selection (`selectedIndex > 0`) OR response arrived too late (> 0.65s): freeze Page 1.
+                // - Fast arrival (<= 0.24s): full merge including #1 (ultra-high-confidence AI can take #1 cleanly).
+                // - Medium arrival (0.24s .. 0.48s): freeze ONLY #1 to protect Space-bar muscle memory while letting
+                //   high-confidence AI candidates immediately land in #2/#3 instead of being trapped at #4+!
+                // - Late arrival (0.48s .. 0.65s): freeze #1-#3 and populate slots #4-#9.
+                if self.selectedIndex > 0 || elapsedSinceKey > 0.65 {
+                    self.emitState()
+                    return
+                }
+                let freezeTopSlots: Int
+                if elapsedSinceKey <= 0.24 {
+                    freezeTopSlots = 0
+                } else if elapsedSinceKey <= 0.48 {
+                    freezeTopSlots = 1
+                } else {
+                    freezeTopSlots = 3
+                }
+                self.mergeLLMCandidates(
+                    resp.candidates,
+                    rawInputLength: rawLen,
+                    primarySpans: segs.first?.spans ?? [],
+                    freezeTopCount: freezeTopSlots
+                )
                 self.emitState()
             }
         }
@@ -114,9 +147,11 @@ extension InputEngine {
     func mergeLLMCandidates(
         _ llmItems: [LLMClient.PredictedItem],
         rawInputLength: Int,
-        primarySpans: [PinyinSpan]
+        primarySpans: [PinyinSpan],
+        freezeTopCount: Int = 0
     ) {
         guard !llmItems.isEmpty else { return }
+        let priorFrozen: [Candidate] = freezeTopCount > 0 ? Array(mergedCandidates.prefix(freezeTopCount)) : []
 
         var byText: [String: Candidate] = [:]
         for c in baseCandidates {
@@ -125,20 +160,18 @@ extension InputEngine {
 
         var promoted: [Candidate] = []
         var seen = Set<String>()
+        var llmLogpByText: [String: Double] = [:]
 
         for item in llmItems {
             guard !item.text.isEmpty, seen.insert(item.text).inserted else { continue }
             // Do not let LLM re-prioritize or inject a right-click deleted or temporarily rolled-back word;
             // non-permanent rollbacks still appear from `baseCandidates` at their default unboosted rank.
             guard !isSuppressed(word: item.text) else { continue }
-            // Strict mode separation:
-            // - Chinese mode: drop all English candidates (`llm_english` or pure ASCII)
-            // - English mode: keep only English/ASCII candidates
+            // English mode stays strictly English-only; Chinese mode accepts both Chinese and basic English/AI·EN candidates.
             let itemIsEnglish = (item.source == "llm_english") || item.text.allSatisfy(\.isASCII)
-            if isChineseMode && itemIsEnglish { continue }
             if !isChineseMode && !itemIsEnglish { continue }
             let finalText: String
-            if !isChineseMode {
+            if itemIsEnglish {
                 finalText = Self.applyEnglishCasing(item.text, rawInput: rawInput)
             } else {
                 finalText = item.text
@@ -175,6 +208,14 @@ extension InputEngine {
 
             let finalConsumedLen = (source == .llmEnglish) ? rawInputLength : consumedLen
 
+            if let lp = item.llmLogp {
+                if let prev = llmLogpByText[finalText] {
+                    llmLogpByText[finalText] = max(prev, lp)
+                } else {
+                    llmLogpByText[finalText] = lp
+                }
+            }
+
             promoted.append(Candidate(
                 text: finalText,
                 pinyin: item.pinyin.isEmpty ? (existing?.pinyin ?? "") : item.pinyin,
@@ -190,7 +231,7 @@ extension InputEngine {
         // - Preserve high-frequency Chinese anchors while applying the ~1/4 AI/auxiliary quota directly
         //   across the front window for BOTH single-syllable and multi-syllable inputs (never buried
         //   behind dozens of offline phrases in the tail).
-        let shouldPinAnchors = isChineseMode
+        let shouldPinAnchors = isChineseMode && !isEnglishForced && !preferEnglishInCurrentInput
         var merged: [Candidate]
         if shouldPinAnchors {
             let window = max(settings.pageSize, min(27, settings.pageSize * 3))
@@ -199,6 +240,33 @@ extension InputEngine {
 
             func offlineScore(for text: String) -> Double {
                 byText[text]?.score ?? 0
+            }
+            func llmLogp(for text: String) -> Double? {
+                llmLogpByText[text]
+            }
+            func isUltraHighConfAI(_ c: Candidate) -> Bool {
+                guard c.source == .llmGenerated || c.source == .llmReranked else { return false }
+                guard !c.text.allSatisfy(\.isASCII), let lp = llmLogp(for: c.text) else { return false }
+                return lp >= Self.ultraHighConfidenceLLMLogp
+            }
+            func isHighConfAI(_ c: Candidate) -> Bool {
+                guard c.source == .llmGenerated || c.source == .llmReranked else { return false }
+                guard !c.text.allSatisfy(\.isASCII), let lp = llmLogp(for: c.text) else { return false }
+                return lp >= Self.highConfidenceLLMLogp
+            }
+            func isLongerChineseExt(_ c: Candidate) -> Bool {
+                !c.text.allSatisfy(\.isASCII) && c.text.count > primarySpans.count
+            }
+            func shouldPromoteGenToMain(_ c: Candidate) -> Bool {
+                guard c.source == .llmGenerated, !c.text.allSatisfy(\.isASCII) else { return false }
+                guard let lp = llmLogp(for: c.text) else { return false }
+                if lp >= Self.ultraHighConfidenceLLMLogp { return true }
+                return lp >= Self.highConfidenceLLMLogp && !isLongerChineseExt(c)
+            }
+            func shouldPromoteGenToFrontSlot(_ c: Candidate) -> Bool {
+                guard c.source == .llmGenerated, !c.text.allSatisfy(\.isASCII) else { return false }
+                guard let lp = llmLogp(for: c.text) else { return false }
+                return lp >= Self.highConfidenceLLMLogp && lp < Self.ultraHighConfidenceLLMLogp && isLongerChineseExt(c)
             }
 
             func mergeLLMWithOfflineDominance(llmFirst: [Candidate], baseRest: [Candidate]) -> [Candidate] {
@@ -211,7 +279,12 @@ extension InputEngine {
                     let bOff = offlineScore(for: bc.text)
                     let lOff = offlineScore(for: lc.text)
                     let lIsPureLLMGen = (lc.source == .llmGenerated || lc.source == .llmEnglish) && byText[lc.text] == nil
-                    if !lIsPureLLMGen && bOff >= lOff + 1.5 {
+                    let lUltra = isUltraHighConfAI(lc)
+                    let lHigh = isHighConfAI(lc)
+                    let offlineOverride = !lIsPureLLMGen && !lUltra && (
+                        (lHigh && bOff >= lOff + 3.0) || (!lHigh && bOff >= lOff + 1.5)
+                    )
+                    if offlineOverride {
                         result.append(bc)
                         bi += 1
                     } else {
@@ -239,9 +312,10 @@ extension InputEngine {
                 var fullPhrases: [Candidate] = []
                 for c in pool {
                     let allowExactEn = (c.text == llmExactEnWinner)
+                    let allowMainGen = shouldPromoteGenToMain(c)
                     let isFull = c.consumedInputLength >= rawInputLength
                         && c.consumedSyllables >= primarySpans.count
-                        && (!Self.isAuxiliaryCandidate(c) || allowExactEn)
+                        && (!Self.isAuxiliaryCandidate(c) || allowExactEn || allowMainGen)
                         && c.source != .rawInput
                     guard isFull, seenMerge.insert(c.text).inserted else { continue }
                     fullPhrases.append(c)
@@ -258,8 +332,11 @@ extension InputEngine {
 
                 // 2) Mid-length phrases + single chars (frequency-sorted)
                 var midAndChars: [Candidate] = []
+                var frontHighConfAI: [Candidate] = []
                 for c in pool where seenMerge.insert(c.text).inserted {
-                    if Self.isAuxiliaryCandidate(c) {
+                    if shouldPromoteGenToFrontSlot(c) {
+                        frontHighConfAI.append(c)
+                    } else if Self.isAuxiliaryCandidate(c) {
                         auxiliary.append(c)
                     } else if c.source != .rawInput {
                         midAndChars.append(c)
@@ -275,7 +352,7 @@ extension InputEngine {
                 // For 3+ syllable inputs (e.g. `buyciifj` -> `不要吃饭`), keep exact full-length words and the #1
                 // full-sentence candidate at the top, then surface top sub-phrases (`不要`, `不要吃`) RIGHT ON PAGE 1
                 // before secondary Viterbi sentences and single characters!
-                let orderedChineseMulti: [Candidate]
+                var orderedChineseMulti: [Candidate]
                 if primarySpans.count >= 3 && !mids.isEmpty {
                     var leadFull: [Candidate] = []
                     var secondarySentences: [Candidate] = []
@@ -296,6 +373,14 @@ extension InputEngine {
                 } else {
                     orderedChineseMulti = orderedFull + mids + chars
                 }
+                if !frontHighConfAI.isEmpty {
+                    let leadingUltraCount = orderedChineseMulti.prefix(while: { isUltraHighConfAI($0) }).count
+                    let insertAt = min(max(1, leadingUltraCount), orderedChineseMulti.count)
+                    orderedChineseMulti.insert(contentsOf: frontHighConfAI.prefix(2), at: insertAt)
+                    if frontHighConfAI.count > 2 {
+                        auxiliary.insert(contentsOf: frontHighConfAI.dropFirst(2), at: 0)
+                    }
+                }
 
                 // Interleave Chinese AI recommendations into the FRONT window so Page 1 (slot #4) and
                 // Pages 2-3 reliably preserve the ~1/4 AI recommendation quota.
@@ -307,28 +392,35 @@ extension InputEngine {
                 )
             } else {
                 var chinese: [Candidate] = []
+                var frontHighConfAI: [Candidate] = []
                 for c in pool where seenMerge.insert(c.text).inserted {
-                    if Self.isAuxiliaryCandidate(c) {
+                    if shouldPromoteGenToMain(c) {
+                        chinese.append(c)
+                    } else if shouldPromoteGenToFrontSlot(c) {
+                        frontHighConfAI.append(c)
+                    } else if Self.isAuxiliaryCandidate(c) {
                         auxiliary.append(c)
                     } else if c.source != .rawInput {
                         chinese.append(c)
                     }
                 }
-                let orderedChinese: [Candidate]
+                var orderedChinese: [Candidate]
                 if isCompleteSingleSyl {
                     // Keep ultra-high-frequency complete-syllable anchors (的/得/地, 一/以/已, 对) frequency-sorted first,
-                    // while letting LLM contextual rerank lift relevant homophones among remaining candidates.
+                    // EXCEPT when an AI candidate has ultra-high contextual confidence (`>= -1.2`), which joins the front.
+                    let ultraFront = chinese.filter { isUltraHighConfAI($0) }
+                    let ultraSet = Set(ultraFront.map(\.text))
                     let anchors = chinese
-                        .filter { offlineScore(for: $0.text) >= 11.0 }
+                        .filter { !ultraSet.contains($0.text) && offlineScore(for: $0.text) >= 11.0 }
                         .sorted { offlineScore(for: $0.text) > offlineScore(for: $1.text) }
                     let anchorSet = Set(anchors.map(\.text))
-                    let rest = chinese.filter { !anchorSet.contains($0.text) }
+                    let rest = chinese.filter { !ultraSet.contains($0.text) && !anchorSet.contains($0.text) }
                     let promotedTexts = Set(promoted.map(\.text))
                     let llmRest = rest.filter { promotedTexts.contains($0.text) }
                     let baseRest = rest
                         .filter { !promotedTexts.contains($0.text) }
                         .sorted { offlineScore(for: $0.text) > offlineScore(for: $1.text) }
-                    orderedChinese = anchors + mergeLLMWithOfflineDominance(llmFirst: llmRest, baseRest: baseRest)
+                    orderedChinese = ultraFront + anchors + mergeLLMWithOfflineDominance(llmFirst: llmRest, baseRest: baseRest)
                 } else {
                     // Incomplete 1-letter initial (`h`, `j`, `sh`): let LLM contextual rerank surface context-matched
                     // characters (e.g. `会` after `产品评审`) ahead of comparable-frequency peers!
@@ -338,6 +430,14 @@ extension InputEngine {
                         .filter { !promotedTexts.contains($0.text) }
                         .sorted { offlineScore(for: $0.text) > offlineScore(for: $1.text) }
                     orderedChinese = mergeLLMWithOfflineDominance(llmFirst: llmChars, baseRest: baseChars)
+                }
+                if !frontHighConfAI.isEmpty {
+                    let leadingUltraCount = orderedChinese.prefix(while: { isUltraHighConfAI($0) }).count
+                    let insertAt = min(max(1, leadingUltraCount), orderedChinese.count)
+                    orderedChinese.insert(contentsOf: frontHighConfAI.prefix(2), at: insertAt)
+                    if frontHighConfAI.count > 2 {
+                        auxiliary.insert(contentsOf: frontHighConfAI.dropFirst(2), at: 0)
+                    }
                 }
                 let orderedAux = Self.prioritizeAuxiliaryCandidates(auxiliary)
                 merged = Self.interleaveFrequencyChinese(
@@ -365,7 +465,8 @@ extension InputEngine {
                 enMerged.append(c)
             }
             let lowRaw = rawInput.lowercased()
-            if let exactIdx = enMerged.firstIndex(where: { $0.text.lowercased() == lowRaw }),
+            if (!isChineseMode || isEnglishForced),
+               let exactIdx = enMerged.firstIndex(where: { $0.text.lowercased() == lowRaw }),
                exactIdx > 0 {
                 let exactCand = enMerged[exactIdx]
                 let isKnownWord = rawInput.count == 1
@@ -379,7 +480,29 @@ extension InputEngine {
             }
             merged = enMerged
         }
-        mergedCandidates = applySessionSuppression(to: merged)
+        let suppressed = applySessionSuppression(to: merged)
+        if !priorFrozen.isEmpty {
+            var llmEnhancedByText: [String: Candidate] = [:]
+            for c in suppressed where llmEnhancedByText[c.text] == nil {
+                llmEnhancedByText[c.text] = c
+            }
+            var stabilized: [Candidate] = []
+            var seenFrozen = Set<String>()
+            for c in priorFrozen where seenFrozen.insert(c.text).inserted {
+                // Keep exact word order at #1-#3, but allow upgrading its badge/source (e.g. `AI`) if LLM confirmed it.
+                if let enhanced = llmEnhancedByText[c.text], enhanced.annotation != nil {
+                    stabilized.append(enhanced)
+                } else {
+                    stabilized.append(c)
+                }
+            }
+            for c in suppressed where seenFrozen.insert(c.text).inserted {
+                stabilized.append(c)
+            }
+            mergedCandidates = stabilized
+        } else {
+            mergedCandidates = suppressed
+        }
     }
 
     /// English / pure-AI suggestions that may take the ~1/4 auxiliary quota in the early window.
@@ -506,7 +629,7 @@ extension InputEngine {
             let resp = await self.llmClient.predictNext(
                 taskId: taskId,
                 context: contextText,
-                maxResults: self.settings.pageSize,
+                maxResults: min(6, self.settings.pageSize),
                 englishMode: !requestedChineseMode
             )
 
@@ -532,11 +655,11 @@ extension InputEngine {
                     self.llmStatus.kvCacheHits += 1
                 }
 
-                // Mode-pure next-input recommendations: Chinese mode shows Chinese only; English mode shows English only.
+                // English mode stays strictly English-only; Chinese mode allows Chinese + contextual English (`AI·EN`).
                 let filteredRecs = resp.predictions.filter { item in
                     guard !self.isSuppressed(word: item.text) else { return false }
                     let isEn = (item.source == "llm_english") || item.text.allSatisfy(\.isASCII)
-                    return requestedChineseMode ? !isEn : isEn
+                    return requestedChineseMode ? true : isEn
                 }
                 guard !filteredRecs.isEmpty else {
                     self.emitState()
@@ -544,7 +667,8 @@ extension InputEngine {
                 }
                 self.nextPredictions = filteredRecs.map { item in
                     let src: CandidateSource = (item.source == "llm_english") ? .llmEnglish : .llmNextPredict
-                    let displayText = requestedChineseMode ? item.text : item.text.lowercased()
+                    let isEn = (src == .llmEnglish) || item.text.allSatisfy(\.isASCII)
+                    let displayText = isEn ? Self.applyEnglishCasing(item.text, rawInput: "") : item.text
                     return Candidate(
                         text: displayText,
                         pinyin: item.pinyin.isEmpty ? displayText.lowercased() : item.pinyin,

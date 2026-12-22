@@ -394,20 +394,20 @@ public struct SogouStatusBarView: View {
                     HStack(spacing: 3) {
                         Image(systemName: "text.bubble")
                             .font(.system(size: 10))
-                        Text("\(snap.taskContextLength)字")
+                        Text("前文 \(snap.llmContextLength)字")
                             .font(.system(size: 11, weight: .medium, design: .monospaced))
                     }
-                    .foregroundColor(snap.taskContextLength > 0 ? palette.contextBadgeText : palette.mutedText)
+                    .foregroundColor(snap.llmContextLength > 0 ? palette.contextBadgeText : palette.mutedText)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3.5)
                     .background(
                         Capsule().fill(
-                            snap.taskContextLength > 0 ? palette.contextBadgeBackground : palette.divider.opacity(0.6)
+                            snap.llmContextLength > 0 ? palette.contextBadgeBackground : palette.divider.opacity(0.6)
                         )
                     )
                 }
                 .buttonStyle(.plain)
-                .help("当前任务保留的上下文：\(snap.taskContextTail.isEmpty ? "（空）" : snap.taskContextTail)\n点击清空当前任务上下文")
+                .help("用于 LLM 推测的前文：共 \(snap.llmContextLength) 字（输入框 \(snap.taskContextLength) 字）\n前文尾部：\(snap.taskContextTail.isEmpty ? "（空）" : snap.taskContextTail)\n点击清空当前任务上下文")
 
                 // Settings button
                 Button(action: { viewModel.onOpenSettings?() }) {

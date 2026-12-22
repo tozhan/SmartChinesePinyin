@@ -37,11 +37,13 @@ public enum SogouThemeStyle: String, Codable, CaseIterable, Sendable {
 
 /// Candidate layout orientation.
 public enum CandidateLayout: String, Codable, CaseIterable, Sendable {
+    case grid3x3 = "grid_3x3"
     case horizontal = "horizontal"
     case vertical = "vertical"
 
     public var displayName: String {
         switch self {
+        case .grid3x3: return "3×3 九宫格（现代卡片）"
         case .horizontal: return "横排（经典搜狗）"
         case .vertical: return "竖排"
         }
@@ -219,6 +221,8 @@ public enum PanelMode: String, Sendable {
 public struct LLMStatus: Equatable, Sendable {
     public var connected: Bool
     public var modelName: String
+    public var availableModels: [String]
+    public var isSwitchingModel: Bool
     public var isPredicting: Bool
     public var lastLatencyMs: Double?
     public var kvCacheHits: Int
@@ -239,6 +243,8 @@ public struct LLMStatus: Equatable, Sendable {
     public init(
         connected: Bool,
         modelName: String,
+        availableModels: [String] = [],
+        isSwitchingModel: Bool = false,
         isPredicting: Bool = false,
         lastLatencyMs: Double? = nil,
         kvCacheHits: Int = 0,
@@ -246,6 +252,8 @@ public struct LLMStatus: Equatable, Sendable {
     ) {
         self.connected = connected
         self.modelName = modelName
+        self.availableModels = availableModels
+        self.isSwitchingModel = isSwitchingModel
         self.isPredicting = isPredicting
         self.lastLatencyMs = lastLatencyMs
         self.kvCacheHits = kvCacheHits
@@ -275,6 +283,12 @@ public struct InputStateSnapshot: Sendable {
     public var activeTaskId: String
     public var taskContextTail: String
     public var taskContextLength: Int
+    /// Exact character count of the combined context (`windowBackground` + typed text + `committedPrefix`)
+    /// actually fed to the local LLM for inference (`0` inside secure/password fields).
+    public var llmContextLength: Int = 0
+    /// Exact combined text currently fed to the local LLM for inference (empty in secure/password fields),
+    /// shown in Preferences so users can inspect what context the LLM actually sees.
+    public var llmContextPreview: String = ""
     public var windowBackgroundTail: String
     public var llmStatus: LLMStatus
     /// Latest auto-recommendations for the current task context (used for inline ghost text & recommendation bar).
@@ -303,12 +317,14 @@ public struct InputStateSnapshot: Sendable {
         committedPrefix: "",
         candidates: [],
         selectedIndex: 0,
-        pageSize: 5,
+        pageSize: 9,
         currentPage: 0,
         totalPages: 0,
         activeTaskId: "default",
         taskContextTail: "",
         taskContextLength: 0,
+        llmContextLength: 0,
+        llmContextPreview: "",
         windowBackgroundTail: "",
         llmStatus: .offline,
         autoRecommendations: []
@@ -319,8 +335,10 @@ public struct InputStateSnapshot: Sendable {
 public struct SmartPinyinSettings: Codable, Equatable, Sendable {
     public var scheme: PinyinScheme = .fullPinyin
     public var theme: SogouThemeStyle = .sogouBlue
-    public var layout: CandidateLayout = .horizontal
-    public var pageSize: Int = 5
+    public var layout: CandidateLayout = .grid3x3
+    public var pageSize: Int = 9
+    /// Schema version for one-time default layout migration (`1` = legacy horizontal 5-item bar, `2` = modern 3x3 grid).
+    public var layoutVersion: Int = 2
     public var enableLLMPrediction: Bool = true
     public var enableNextInputPrediction: Bool = true
     public var showXiaoheFullPinyinHint: Bool = true
@@ -374,8 +392,19 @@ public struct SmartPinyinSettings: Codable, Equatable, Sendable {
         let d = SmartPinyinSettings()
         self.scheme = try c.decodeIfPresent(PinyinScheme.self, forKey: .scheme) ?? d.scheme
         self.theme = try c.decodeIfPresent(SogouThemeStyle.self, forKey: .theme) ?? d.theme
-        self.layout = try c.decodeIfPresent(CandidateLayout.self, forKey: .layout) ?? d.layout
-        self.pageSize = try c.decodeIfPresent(Int.self, forKey: .pageSize) ?? d.pageSize
+        let decodedVersion = try c.decodeIfPresent(Int.self, forKey: .layoutVersion) ?? 1
+        let hadExplicitLayout = c.contains(.layout)
+        let decodedLayout = try c.decodeIfPresent(CandidateLayout.self, forKey: .layout) ?? d.layout
+        let decodedPageSize = try c.decodeIfPresent(Int.self, forKey: .pageSize) ?? d.pageSize
+        // One-time upgrade for existing macOS UserDefaults saved with the legacy 5-item horizontal default.
+        if decodedVersion < 2 && hadExplicitLayout && decodedLayout == .horizontal {
+            self.layout = .grid3x3
+            self.pageSize = 9
+        } else {
+            self.layout = decodedLayout
+            self.pageSize = decodedPageSize
+        }
+        self.layoutVersion = max(2, decodedVersion)
         self.enableLLMPrediction = try c.decodeIfPresent(Bool.self, forKey: .enableLLMPrediction) ?? d.enableLLMPrediction
         self.enableNextInputPrediction = try c.decodeIfPresent(Bool.self, forKey: .enableNextInputPrediction) ?? d.enableNextInputPrediction
         self.showXiaoheFullPinyinHint = try c.decodeIfPresent(Bool.self, forKey: .showXiaoheFullPinyinHint) ?? d.showXiaoheFullPinyinHint

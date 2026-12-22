@@ -24,9 +24,9 @@ final class SmartPinyinController: IMKInputController {
             runtime.engine.refreshLLMStatus()
 
             if let textClient = sender as? (any IMKTextInput & NSObjectProtocol) {
-                // If focus transferred to a new text client while an old candidate bar was open, dismiss it immediately!
+                // If focus transferred to a new text client while still composing, commit to the PREVIOUS client first!
                 if let prev = runtime.activeClient, prev !== textClient {
-                    runtime.dismissCandidatePanelForCursorDeparture(clearClientMarkedText: runtime.engine.isComposing)
+                    runtime.commitCompositionAndDismissForFocusDeparture(client: prev)
                 }
                 runtime.activeClient = textClient
                 runtime.ensureEventTapReady()
@@ -36,7 +36,7 @@ final class SmartPinyinController: IMKInputController {
                 runtime.resetCaretCache(for: bundleId)
                 runtime.engine.activateTask(id: bundleId, title: bundleId)
                 // Only sync surrounding text silently — never pop up candidate/recommend dialog on click or focus!
-                let gotIMKit = pullSurroundingContextIfAvailable(from: textClient, into: runtime.engine, triggerAutoRecommend: false)
+                let gotIMKit = runtime.pullSurroundingContextIfAvailable(from: textClient, triggerAutoRecommend: false, allowZeroReset: true)
                 runtime.refreshWindowContext(for: textClient, hasIMKitText: gotIMKit, force: true)
             }
             runtime.statusBarPanel.update(
@@ -50,13 +50,8 @@ final class SmartPinyinController: IMKInputController {
         MainActor.assumeIsolated {
             let runtime = IMRuntime.shared
             if runtime.engine.isComposing {
-                let raw = runtime.engine.currentSnapshot.committedPrefix + runtime.engine.currentSnapshot.rawInput
-                runtime.engine.cancelComposition()
-                // Use `apply(.commit)` so deferred empty-mark clear is cancelled and insertText
-                // replaces composition atomically (same Youdao WKWebView race as Space/Enter commit).
-                if let textClient = sender as? (any IMKTextInput & NSObjectProtocol), !raw.isEmpty {
-                    runtime.apply(action: .commit(raw), to: textClient)
-                }
+                let textClient = (sender as? (any IMKTextInput & NSObjectProtocol)) ?? runtime.activeClient
+                runtime.commitCompositionAndDismissForFocusDeparture(client: textClient)
             }
             runtime.engine.flushPendingLearningsIfSurvived()
             runtime.engine.resetImmediateAutoSpaceBoundary()
@@ -73,19 +68,10 @@ final class SmartPinyinController: IMKInputController {
     override func commitComposition(_ sender: Any!) {
         MainActor.assumeIsolated {
             let runtime = IMRuntime.shared
-            guard runtime.engine.isComposing else {
-                if runtime.engine.currentSnapshot.mode != .hidden {
-                    runtime.dismissCandidatePanelForCursorDeparture(clearClientMarkedText: false)
-                }
-                return
-            }
             // Host app forced composition to commit (e.g. clicking away or moving focus) —
             // commit cleanly WITHOUT triggering an idle AI recommendation at the old cursor!
-            let action = runtime.engine.commitCurrentCompositionWithoutNextPredict()
             let client = (sender as? (any IMKTextInput & NSObjectProtocol)) ?? runtime.activeClient
-            runtime.apply(action: action, to: client)
-            runtime.candidatePanel.hide()
-            runtime.stopCaretDriftWatcher()
+            runtime.commitCompositionAndDismissForFocusDeparture(client: client)
         }
     }
 
@@ -163,6 +149,8 @@ final class SmartPinyinController: IMKInputController {
                 if snap.mode == .nextPredict || (!runtime.engine.isComposing && snap.llmStatus.isPredicting) {
                     runtime.dismissCandidatePanelForCursorDeparture(clearClientMarkedText: false)
                 }
+                runtime.windowContextReader.invalidateThrottle(for: textClient?.bundleIdentifier())
+                runtime.scheduleSilentContextSyncAfterCursorMove(delay: 0.10)
             }
             return false
         }
@@ -241,18 +229,27 @@ final class SmartPinyinController: IMKInputController {
                 } else {
                     runtime.engine.noteHostCursorMoved()
                 }
+                let isDestructiveShortcut = (primaryOnly == .command && (lowChar == "z" || lowChar == "x"))
+                    || (Int(event.keyCode) == kVK_Delete && (mods.contains(.option) || mods.contains(.command)))
                 runtime.engine.resetImmediateAutoSpaceBoundary()
                 let snap = runtime.engine.currentSnapshot
                 if snap.mode != .hidden || runtime.engine.isComposing || snap.llmStatus.isPredicting {
-                    runtime.dismissCandidatePanelForCursorDeparture(clearClientMarkedText: runtime.engine.isComposing)
+                    if isDestructiveShortcut {
+                        runtime.dismissCandidatePanelForCursorDeparture(clearClientMarkedText: runtime.engine.isComposing)
+                    } else {
+                        runtime.commitCompositionAndDismissForFocusDeparture(client: textClient)
+                    }
                 }
+                runtime.windowContextReader.invalidateThrottle(for: textClient?.bundleIdentifier())
+                runtime.scheduleSilentContextSyncAfterCursorMove(delay: 0.10)
                 return false
             }
 
             // Explicit cursor-navigation / selection keys (Home, End, PageUp, PageDown, ForwardDelete, Shift+Arrow):
             // reset same-line auto-space boundary, dismiss candidate bar, and pass through cleanly.
             if Self.isCursorNavigationKey(keyCode: event.keyCode, mods: mods) {
-                if Int(event.keyCode) == kVK_ForwardDelete {
+                let isForwardDelete = (Int(event.keyCode) == kVK_ForwardDelete)
+                if isForwardDelete {
                     runtime.engine.noteHostDestructiveEdit(.wordOrLineDelete)
                     runtime.windowContextReader.invalidateThrottle(for: textClient?.bundleIdentifier())
                 } else {
@@ -261,7 +258,11 @@ final class SmartPinyinController: IMKInputController {
                 runtime.engine.resetImmediateAutoSpaceBoundary()
                 let snap = runtime.engine.currentSnapshot
                 if snap.mode != .hidden || runtime.engine.isComposing || snap.llmStatus.isPredicting {
-                    runtime.dismissCandidatePanelForCursorDeparture(clearClientMarkedText: runtime.engine.isComposing)
+                    if isForwardDelete {
+                        runtime.dismissCandidatePanelForCursorDeparture(clearClientMarkedText: runtime.engine.isComposing)
+                    } else {
+                        runtime.commitCompositionAndDismissForFocusDeparture(client: textClient)
+                    }
                 }
                 return false
             }
@@ -283,12 +284,22 @@ final class SmartPinyinController: IMKInputController {
             }
 
             // Before first character of a new composition, opportunistically sync surrounding text & chat area
-            if !runtime.engine.isComposing, case .character = mappedEvent, let textClient {
+            // (only for ASCII letters starting composition — never on digits or `.` so `2` + `.` -> `2.` is never raced!)
+            if case .character = mappedEvent {
+                runtime.cancelPendingCursorContextSync()
+            }
+            if !runtime.engine.isComposing,
+               case .character(let chStr) = mappedEvent,
+               let firstCh = chStr.first,
+               (firstCh >= "a" && firstCh <= "z") || (firstCh >= "A" && firstCh <= "Z"),
+               let textClient {
                 if WindowContextReader.isSystemSecureInputActive() {
                     runtime.engine.setSecureFieldActive(true)
                 } else {
-                    let gotIMKit = pullSurroundingContextIfAvailable(from: textClient, into: runtime.engine)
-                    runtime.refreshWindowContext(for: textClient, hasIMKitText: gotIMKit, force: false)
+                    // Do NOT block Keystroke #1 on synchronous IMKit XPC (`selectedRange` + `attributedSubstring`)!
+                    // Context is already synced on `activateServer`, `leftMouseUp`, and every commit; only kick off
+                    // a throttled, non-blocking background AX refresh so the candidate card pops up instantaneously.
+                    runtime.refreshWindowContext(for: textClient, hasIMKitText: false, force: false)
                 }
             }
 
@@ -299,6 +310,11 @@ final class SmartPinyinController: IMKInputController {
             }
             switch action {
             case .passThrough:
+                // Idle arrow keys move the caret inside the editor/conversation -> silently re-sync context!
+                if mappedEvent == .arrowLeft || mappedEvent == .arrowRight || mappedEvent == .arrowUp || mappedEvent == .arrowDown {
+                    runtime.windowContextReader.invalidateThrottle(for: textClient?.bundleIdentifier())
+                    runtime.scheduleSilentContextSyncAfterCursorMove(delay: 0.10)
+                }
                 return false
             case .handled:
                 return true
@@ -443,41 +459,5 @@ final class SmartPinyinController: IMKInputController {
             guard let chars = event.characters, !chars.isEmpty else { return nil }
             return .character(chars)
         }
-    }
-
-    /// Best-effort read of text preceding the caret from the host application (when supported by the app).
-    @discardableResult
-    private func pullSurroundingContextIfAvailable(
-        from client: any IMKTextInput & NSObjectProtocol,
-        into engine: InputEngine,
-        triggerAutoRecommend: Bool = false
-    ) -> Bool {
-        guard !WindowContextReader.isSystemSecureInputActive() else {
-            engine.setSecureFieldActive(true)
-            return false
-        }
-        let sel = client.selectedRange()
-        guard sel.location != NSNotFound else { return false }
-        if sel.location == 0 {
-            // CRITICAL: Chrome / Electron / Cursor / ChatGPT / Lark / Obsidian routinely report
-            // `selectedRange() == {0, 0}` even when hundreds of characters are already in the input box!
-            // Never wipe `TaskContextStore` on `sel.location == 0`, and return `false` so Accessibility
-            // (`WindowContextReader`) can still read the real text before the caret as fallback.
-            // However, if the client DOES expose text right after caret 0 (e.g. native Cocoa editor with
-            // caret moved to start of document), reset the same-line auto-space boundary immediately!
-            if let afterCaret = client.attributedSubstring(from: NSRange(location: 0, length: 1)),
-               !afterCaret.string.isEmpty {
-                engine.resetImmediateAutoSpaceBoundary()
-            }
-            return false
-        }
-        let readLen = min(sel.location, engine.settings.maxContextChars)
-        let range = NSRange(location: sel.location - readLen, length: readLen)
-        if let attr = client.attributedSubstring(from: range), !attr.string.isEmpty {
-            let safe = SensitiveTextRedactor.redactPreservingBoundary(attr.string)
-            engine.syncSurroundingPrefix(safe, triggerAutoRecommend: triggerAutoRecommend)
-            return true
-        }
-        return false
     }
 }
